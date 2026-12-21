@@ -3,10 +3,9 @@
 #include <string>
 
 #include "abort_helper.h"
-#include "workers/control_net_worker.h"
+#include "internal/model_defaults.h"
 #include "workers/create_context_worker.h"
-#include "workers/generate_image_worker.h"
-#include "workers/generate_video_worker.h"
+#include "workers/generation_workers.h"
 
 Napi::FunctionReference StableDiffusionContext::constructor_;
 
@@ -38,20 +37,19 @@ Napi::Object StableDiffusionContext::Init(Napi::Env env, Napi::Object exports) {
 
 StableDiffusionContext::StableDiffusionContext(const Napi::CallbackInfo& info)
     : Napi::ObjectWrap<StableDiffusionContext>(info) {
-    Napi::Env env = info.Env();
-
-    // Internal construction from Create() — receives an External<sd_ctx_t>.
+    // Internal construction from Wrap(): receives an External<SdCtxPtr>.
     if (info.Length() >= 1 && info[0].IsExternal()) {
-        sd_ctx_t* raw = info[0].As<Napi::External<sd_ctx_t>>().Data();
-        ctx_ = SdCtxPtr(raw, [](sd_ctx_t* c) {
-            if (c) free_sd_ctx(c);
-        });
-        abort_state_ = std::make_shared<AbortHelper::AbortState>();
+        handle_ = *info[0].As<Napi::External<SdCtxPtr>>().Data();
         return;
     }
-
-    Napi::TypeError::New(env, "Use StableDiffusionContext.create() instead of new")
+    Napi::TypeError::New(info.Env(), "Use StableDiffusionContext.create() instead of new")
         .ThrowAsJavaScriptException();
+}
+
+Napi::Object StableDiffusionContext::Wrap(Napi::Env env, SdCtxPtr handle) {
+    // The constructor copies the shared_ptr synchronously, so pointing the
+    // External at this local is safe.
+    return constructor_.New({Napi::External<SdCtxPtr>::New(env, &handle)});
 }
 
 Napi::Value StableDiffusionContext::Create(const Napi::CallbackInfo& info) {
@@ -60,155 +58,120 @@ Napi::Value StableDiffusionContext::Create(const Napi::CallbackInfo& info) {
         Napi::TypeError::New(env, "Expected options object").ThrowAsJavaScriptException();
         return env.Undefined();
     }
+    return (new CreateContextWorker(env, info[0].As<Napi::Object>()))->Start();
+}
 
-    Napi::Object opts = info[0].As<Napi::Object>();
-    auto* worker = new CreateContextWorker(env, opts, constructor_);
-    auto promise = worker->Deferred().Promise();
-    worker->Queue();
-    return promise;
+bool StableDiffusionContext::EnsureOpen(Napi::Env env) {
+    if (handle_) return true;
+    Napi::Error::New(env, "Context is closed").ThrowAsJavaScriptException();
+    return false;
 }
 
 Napi::Value StableDiffusionContext::GenerateImage(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!ctx_) {
-        Napi::Error::New(env, "Context is closed").ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
+    if (!EnsureOpen(env)) return env.Undefined();
     if (info.Length() < 1 || !info[0].IsObject()) {
         Napi::TypeError::New(env, "Expected options object").ThrowAsJavaScriptException();
         return env.Undefined();
     }
-
-    Napi::Object opts = info[0].As<Napi::Object>();
-    // Wipe stale abort state on the JS thread before queueing — doing it on
-    // the worker thread inside Scope::Scope() races with native.abort() calls
-    // landing between Queue() and Execute() and silently drops them.
-    AbortHelper::clearAbort(*abort_state_);
-    auto* worker = new GenerateImageWorker(env, ctx_, abort_state_, opts);
-    auto promise = worker->Deferred().Promise();
-    worker->Queue();
-    return promise;
+    // Clear stale abort state on the JS thread before queueing: clearing on
+    // the worker thread would race with abort() landing between Queue() and
+    // Execute() and silently drop it.
+    AbortHelper::clearAbort(handle_->abort);
+    return (new GenerateImageWorker(env, handle_, info[0].As<Napi::Object>()))->Start();
 }
 
 Napi::Value StableDiffusionContext::GenerateVideo(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!ctx_) {
-        Napi::Error::New(env, "Context is closed").ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
+    if (!EnsureOpen(env)) return env.Undefined();
     if (info.Length() < 1 || !info[0].IsObject()) {
         Napi::TypeError::New(env, "Expected options object").ThrowAsJavaScriptException();
         return env.Undefined();
     }
-
-    Napi::Object opts = info[0].As<Napi::Object>();
-    // See note in GenerateImage — clear on JS thread, not worker thread.
-    AbortHelper::clearAbort(*abort_state_);
-    auto* worker = new GenerateVideoWorker(env, ctx_, abort_state_, opts);
-    auto promise = worker->Deferred().Promise();
-    worker->Queue();
-    return promise;
+    AbortHelper::clearAbort(handle_->abort);
+    return (new GenerateVideoWorker(env, handle_, info[0].As<Napi::Object>()))->Start();
 }
 
 Napi::Value StableDiffusionContext::GetDefaultSampleMethod(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!ctx_) {
-        Napi::Error::New(env, "Context is closed").ThrowAsJavaScriptException();
+    if (!EnsureOpen(env)) return env.Undefined();
+    std::string out, error;
+    if (!ModelDefaults::SampleMethod(handle_->ctx, out, error)) {
+        Napi::Error::New(env, "Failed to read the default sample method: " + error).ThrowAsJavaScriptException();
         return env.Undefined();
     }
-    sample_method_t method = sd_get_default_sample_method(ctx_.get());
-    return Napi::String::New(env, sd_sample_method_name(method));
+    return Napi::String::New(env, out);
 }
 
 Napi::Value StableDiffusionContext::GetDefaultScheduler(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!ctx_) {
-        Napi::Error::New(env, "Context is closed").ThrowAsJavaScriptException();
+    if (!EnsureOpen(env)) return env.Undefined();
+    std::string method;
+    if (info.Length() >= 1 && info[0].IsString()) method = info[0].As<Napi::String>().Utf8Value();
+    std::string out, error;
+    if (!ModelDefaults::Scheduler(handle_->ctx, method, out, error)) {
+        Napi::Error::New(env, "Failed to read the default scheduler: " + error).ThrowAsJavaScriptException();
         return env.Undefined();
     }
-
-    sample_method_t method = SAMPLE_METHOD_COUNT;
-    if (info.Length() >= 1 && info[0].IsString()) {
-        std::string name = info[0].As<Napi::String>().Utf8Value();
-        method = str_to_sample_method(name.c_str());
-    }
-
-    scheduler_t scheduler = sd_get_default_scheduler(ctx_.get(), method);
-    return Napi::String::New(env, sd_scheduler_name(scheduler));
+    return Napi::String::New(env, out);
 }
 
 Napi::Value StableDiffusionContext::GetModelVersionName(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!ctx_) {
-        Napi::Error::New(env, "Context is closed").ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
-    return Napi::String::New(env, sd_get_model_version_name(ctx_.get()));
+    if (!EnsureOpen(env)) return env.Undefined();
+    return Napi::String::New(env, sd_get_model_version_name(handle_->ctx));
 }
 
 Napi::Value StableDiffusionContext::LoadControlNet(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!ctx_) {
-        Napi::Error::New(env, "Context is closed").ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
-    if (info.Length() < 1 || !info[0].IsString()) {
+    if (!EnsureOpen(env)) return env.Undefined();
+    if (info.Length() < 1 || !info[0].IsString() || info[0].As<Napi::String>().Utf8Value().empty()) {
         Napi::TypeError::New(env, "Expected ControlNet model path string").ThrowAsJavaScriptException();
         return env.Undefined();
     }
-    std::string path = info[0].As<Napi::String>().Utf8Value();
-    auto* worker = new ControlNetWorker(env, ctx_, std::move(path));
-    auto promise = worker->Deferred().Promise();
-    worker->Queue();
-    return promise;
+    return (new ControlNetWorker(env, handle_, info[0].As<Napi::String>().Utf8Value()))->Start();
 }
 
 Napi::Value StableDiffusionContext::UnloadControlNet(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!ctx_) {
-        Napi::Error::New(env, "Context is closed").ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
-    auto* worker = new ControlNetWorker(env, ctx_, std::string());
-    auto promise = worker->Deferred().Promise();
-    worker->Queue();
-    return promise;
+    if (!EnsureOpen(env)) return env.Undefined();
+    return (new ControlNetWorker(env, handle_, std::string()))->Start();
 }
 
 Napi::Value StableDiffusionContext::HasControlNet(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (!ctx_) {
-        Napi::Error::New(env, "Context is closed").ThrowAsJavaScriptException();
-        return env.Undefined();
-    }
-    return Napi::Boolean::New(env, sd_ctx_has_control_net(ctx_.get()));
+    if (!EnsureOpen(env)) return env.Undefined();
+    return Napi::Boolean::New(env, handle_->has_control_net.load());
 }
 
 void StableDiffusionContext::Abort(const Napi::CallbackInfo& info) {
-    if (!abort_state_) return;
+    if (!handle_) return;
     // Default: hard cancel. { mode: 'skip-pending' } finishes the current
     // batch image, skips the remaining latents, and the generate call
     // resolves with the completed images (partial success, no AbortError).
     sd_cancel_mode_t mode = SD_CANCEL_ALL;
     if (info.Length() >= 1 && info[0].IsObject()) {
-        Napi::Object opts = info[0].As<Napi::Object>();
-        if (opts.Has("mode") && opts.Get("mode").IsString()) {
-            std::string m = opts.Get("mode").As<Napi::String>().Utf8Value();
-            if (m == "skip-pending") mode = SD_CANCEL_NEW_LATENTS;
-        }
+        Napi::Value m = info[0].As<Napi::Object>().Get("mode");
+        if (m.IsString() && m.As<Napi::String>().Utf8Value() == "skip-pending") mode = SD_CANCEL_NEW_LATENTS;
     }
-    AbortHelper::requestAbort(*abort_state_, mode);
+    AbortHelper::requestAbort(handle_->abort, mode);
+    // Thread-safe, and a no-op on an idle context. Reaches the engine during
+    // model loading too, where no progress callback runs. An abort landing
+    // before the engine starts executing is promoted by the progress
+    // callback instead (see Progress::Dispatch).
+    sd_cancel_generation(handle_->ctx, mode);
 }
 
 void StableDiffusionContext::Close(const Napi::CallbackInfo& info) {
-    // Signal in-flight workers to abort at the next checkpoint, then drop
-    // the wrapper's ref. The worker holds its own shared_ptr to abort_state_
-    // so the flag stays observable for it; the native ctx is freed when
-    // the last ref (worker or wrapper) drops.
-    if (abort_state_) AbortHelper::requestAbort(*abort_state_);
-    ctx_.reset();
+    // Abort any in-flight work, then drop the wrapper's reference; the native
+    // context is freed when the last reference (worker or wrapper) drops.
+    if (handle_) {
+        AbortHelper::requestAbort(handle_->abort);
+        sd_cancel_generation(handle_->ctx, SD_CANCEL_ALL);
+    }
+    handle_.reset();
 }
 
 Napi::Value StableDiffusionContext::IsClosed(const Napi::CallbackInfo& info) {
-    return Napi::Boolean::New(info.Env(), !ctx_);
+    return Napi::Boolean::New(info.Env(), !handle_);
 }

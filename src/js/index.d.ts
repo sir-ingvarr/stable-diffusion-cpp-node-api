@@ -16,7 +16,16 @@ export type SampleMethod =
     | 'ddim_trailing'
     | 'tcd'
     | 'res_multistep'
-    | 'res_2s';
+    | 'res_2s'
+    | 'er_sde'
+    | 'euler_cfg_pp'
+    | 'euler_a_cfg_pp'
+    | 'euler_ge'
+    | 'dpm++2m_sde'
+    | 'dpm++2m_sde_bt'
+    | 'lms'
+    /** Let the model choose (same as omitting the option). */
+    | 'auto';
 
 export type Scheduler =
     | 'discrete'
@@ -29,7 +38,17 @@ export type Scheduler =
     | 'smoothstep'
     | 'kl_optimal'
     | 'lcm'
-    | 'bong_tangent';
+    | 'bong_tangent'
+    | 'ltx2'
+    | 'logit_normal'
+    | 'flux2'
+    | 'flux'
+    | 'beta'
+    | 'llada_image'
+    /** Alias of 'discrete'. */
+    | 'normal'
+    /** Let the model choose (same as omitting the option). */
+    | 'auto';
 
 export type SdType =
     | 'f32'
@@ -65,17 +84,35 @@ export type SdType =
     | 'tq2_0'
     | 'mxfp4';
 
-export type RngType = 'std_default' | 'cuda' | 'cpu';
+export type RngType = 'std_default' | 'cuda' | 'cpu' | 'auto';
 
-export type Prediction = 'eps' | 'v' | 'edm_v' | 'flow' | 'flux_flow' | 'flux2_flow';
+/**
+ * 'flux2_flow' was removed upstream (master-1278) and is rejected; omit the
+ * option or use 'auto' so the model selects its own flow prediction.
+ */
+export type Prediction =
+    | 'auto'
+    | 'eps'
+    | 'v'
+    | 'edm_v'
+    | 'flow'
+    | 'flux_flow'
+    | 'sefi_flow'
+    | 'minit2i_flow'
+    | 'sensenova_u1_flow'
+    | 'flux3_flow'
+    | 'h3_av_flow'
+    | 'ming_image_flow';
 
 export type PreviewMode = 'none' | 'proj' | 'tae' | 'vae';
 
-export type LogLevel = 0 | 1 | 2 | 3; // debug, info, warn, error
+export type LogLevel = 0 | 1 | 2 | 3 | 4; // debug, verbose, info, warn, error
 
-export type LoraApplyMode = 'auto' | 'immediately' | 'at_runtime';
+/** 'immediately' / 'at_runtime' are deprecated upstream aliases of 'merge' / 'forward'. */
+export type LoraApplyMode = 'auto' | 'merge' | 'forward' | 'immediately' | 'at_runtime';
 
-export type CacheMode = 'disabled' | 'easycache' | 'ucache' | 'dbcache' | 'taylorseer' | 'cachedit' | 'spectrum';
+/** 'cachedit' is accepted as the previous spelling of 'cache_dit'. */
+export type CacheMode = 'disabled' | 'easycache' | 'ucache' | 'dbcache' | 'taylorseer' | 'cache_dit' | 'cachedit' | 'spectrum';
 
 export type HiresUpscaler =
     | 'none'
@@ -109,6 +146,11 @@ export interface EmbeddingDefinition {
     path: string;
 }
 
+/**
+ * @deprecated Skip-layer guidance moved to DGL-only workflows upstream
+ * (master-1278). A non-zero `scale` or non-empty `layers` now rejects the
+ * generation with code 'SD_STATUS_UNSUPPORTED'.
+ */
 export interface SlgParams {
     layers?: number[];
     layerStart?: number;
@@ -120,6 +162,7 @@ export interface GuidanceParams {
     txtCfg?: number;
     imgCfg?: number;
     distilledGuidance?: number;
+    /** @deprecated See {@link SlgParams}: active SLG settings are rejected. */
     slg?: SlgParams;
 }
 
@@ -129,8 +172,14 @@ export interface SampleParams {
     sampleMethod?: SampleMethod;
     sampleSteps?: number;
     eta?: number;
+    /**
+     * @deprecated Timestep shifting moved to DGL-only workflows upstream; a
+     * non-zero value is rejected with code 'SD_STATUS_UNSUPPORTED'.
+     */
     shiftedTimestep?: number;
     flowShift?: number;
+    /** Sampler-specific extra arguments as a key=value list (upstream `sample.args`). */
+    extraArgs?: string;
     customSigmas?: number[];
 }
 
@@ -171,6 +220,8 @@ export interface HiresParams {
     steps?: number;
     denoisingStrength?: number;
     upscaleTileSize?: number;
+    /** Complete sigma schedule for the refinement pass (overrides steps / denoisingStrength). */
+    customSigmas?: number[];
 }
 
 export interface TilingParams {
@@ -186,10 +237,41 @@ export interface TilingParams {
     extraTilingArgs?: string;
 }
 
+/**
+ * @deprecated PhotoMaker moved to DGL-only workflows upstream (master-1278).
+ * Supplying idImages or idEmbedPath rejects the generation with code
+ * 'SD_STATUS_UNSUPPORTED'.
+ */
 export interface PhotoMakerParams {
     idImages?: SdImage[];
     idEmbedPath?: string;
     styleStrength?: number;
+}
+
+// --- Errors ---
+
+/**
+ * Native failures reject with an `Error` whose `code` names the upstream
+ * status, e.g. a missing model rejects `create()` with
+ * 'SD_STATUS_LOAD_FAILED' and an invalid option with
+ * 'SD_STATUS_OUT_OF_RANGE' / 'SD_STATUS_TYPE_MISMATCH'. Hard aborts reject
+ * with message "Aborted" and code 'SD_STATUS_CANCELLED' (or an AbortError
+ * when an AbortSignal was used).
+ */
+export type SdErrorCode =
+    | 'SD_STATUS_INVALID_ARGUMENT'
+    | 'SD_STATUS_UNKNOWN_KEY'
+    | 'SD_STATUS_TYPE_MISMATCH'
+    | 'SD_STATUS_OUT_OF_RANGE'
+    | 'SD_STATUS_UNSUPPORTED'
+    | 'SD_STATUS_OUT_OF_MEMORY'
+    | 'SD_STATUS_LOAD_FAILED'
+    | 'SD_STATUS_GENERATION_FAILED'
+    | 'SD_STATUS_BUSY'
+    | 'SD_STATUS_CANCELLED';
+
+export interface SdError extends Error {
+    code?: SdErrorCode;
 }
 
 // --- Abort support ---
@@ -210,9 +292,20 @@ export interface ContextOptions extends AbortableOptions {
     llmVisionPath?: string;
     diffusionModelPath?: string;
     highNoiseDiffusionModelPath?: string;
+    /** Separate diffusion model for the unconditional pass. */
+    uncondDiffusionModelPath?: string;
+    /** Audio encoder for audio-conditioned video models. */
+    audioEncoderPath?: string;
+    /** Audio VAE for models that generate a soundtrack. */
+    audioVaePath?: string;
+    /** Embeddings connector weights (LTX-2 style text-encoder connectors). */
+    embeddingsConnectorsPath?: string;
     vaePath?: string;
+    /** VAE layout override when auto-detection picks the wrong one. */
+    vaeFormat?: 'auto' | 'flux' | 'sd3' | 'flux2' | 'wan';
     taesdPath?: string;
     controlNetPath?: string;
+    /** @deprecated PhotoMaker moved to DGL upstream; a non-empty path is rejected. */
     photoMakerPath?: string;
     tensorTypeRules?: string;
     embeddings?: EmbeddingDefinition[];
@@ -220,6 +313,7 @@ export interface ContextOptions extends AbortableOptions {
     vaeDecodeOnly?: boolean;
     /** @deprecated No-op since the 2026-10 upstream bump (the device residency manager owns param lifetime). */
     freeParamsImmediately?: boolean;
+    /** CPU threads. Omitted, 0 or negative = automatic (physical core count). */
     nThreads?: number;
     wtype?: SdType;
     rngType?: RngType;
@@ -249,6 +343,8 @@ export interface ContextOptions extends AbortableOptions {
     splitMode?: string;
     /** Optional per-device GiB budget for managed weights/buffers. */
     maxVram?: string;
+    /** Optional GiB budget for system RAM (same syntax as maxVram). */
+    maxRam?: string;
     /** Automatic compute placement (default true upstream). */
     autoFit?: boolean;
     /** Comma-separated ggml RPC server addresses. */
@@ -264,6 +360,27 @@ export interface ContextOptions extends AbortableOptions {
     flashAttn?: boolean;
     /** SageAttention (quantized attention). */
     sageAttn?: boolean;
+    /**
+     * Attention implementation: 'auto', 'flash', 'sage', 'sage1', 'sage2',
+     * 'sage2++', 'sage3', 'int8', 'sol', 'spark', 'off', or per-module
+     * assignments such as "auto,diffusion=sol". The sage / int8 / sol / spark
+     * modes are diffusion-only. Supersedes flashAttn / sageAttn.
+     */
+    attnType?: string;
+    /** Scale for quantized attention (see upstream docs/guides/sage_attention.md). */
+    attnScale?: number;
+    /** Linear-layer execution: 'auto', 'i8', 'raw', or per-module, e.g. "dit=i8,te=raw". */
+    linearType?: string;
+    /** Scale for INT8 linear layers (see upstream docs/guides/int8_convrot.md). */
+    linearScale?: number;
+    /** Flash attention 'on' | 'off' | 'auto', optionally per module. */
+    flashAttnMode?: string;
+    /** Direct convolution mode, optionally per module (upstream docs/guides/backend.md). */
+    convDirectMode?: string;
+    /** Evaluate the conditional and unconditional passes as one batch. */
+    batchedCfg?: boolean;
+    /** Disable segmented (streamed) compute of large models. */
+    disableSegmentedCompute?: boolean;
     diffusionFlashAttn?: boolean;
     taePreviewOnly?: boolean;
     diffusionConvDirect?: boolean;
@@ -296,11 +413,14 @@ export interface ImageGenerationOptions extends AbortableOptions {
     clipSkip?: number;
     initImage?: SdImage;
     refImages?: SdImage[];
-    /** @deprecated Maps to refImageArgs `resize_before_vae=false` when false; prefer `refImageArgs`. */
+    /**
+     * @deprecated Custom reference-image handling moved to DGL upstream:
+     * reference images follow the model defaults. `false` is rejected.
+     */
     autoResizeRefImage?: boolean;
-    /** @deprecated Maps to refImageArgs `ref_index_mode=increase`; prefer `refImageArgs`. */
+    /** @deprecated See autoResizeRefImage; `true` is rejected. */
     increaseRefIndex?: boolean;
-    /** Reference-image args as a key=value list, e.g. "resize_before_vae=false,ref_index_mode=increase". */
+    /** @deprecated See autoResizeRefImage; a non-empty value is rejected. */
     refImageArgs?: string;
     maskImage?: SdImage;
     width?: number;
@@ -311,10 +431,15 @@ export interface ImageGenerationOptions extends AbortableOptions {
     batchCount?: number;
     controlImage?: SdImage;
     controlStrength?: number;
+    /** Control mode for union ControlNets, e.g. 'canny', 'depth', 'pose', 'scribble', 'segment', 'repaint'. */
+    controlType?: string;
+    /** Number of layers for layered Qwen-Image generation. */
+    qwenImageLayers?: number;
     /** Seamless tiling along x (moved here from ContextOptions upstream). */
     circularX?: boolean;
     /** Seamless tiling along y (moved here from ContextOptions upstream). */
     circularY?: boolean;
+    /** @deprecated See {@link PhotoMakerParams}. */
     photoMaker?: PhotoMakerParams;
     vaeTiling?: TilingParams;
     cache?: CacheParams;
@@ -332,7 +457,13 @@ export interface VideoGenerationOptions extends AbortableOptions {
     width?: number;
     height?: number;
     sampleParams?: SampleParams;
-    highNoiseSampleParams?: SampleParams;
+    /**
+     * High-noise expert settings for two-stage video models. Only
+     * `sampleSteps` is supported (-1 = split `sampleParams.sampleSteps` by
+     * `moeBoundary`); independent high-noise CFG / sampler / scheduler
+     * settings moved to DGL upstream and are rejected.
+     */
+    highNoiseSampleParams?: Pick<SampleParams, 'sampleSteps'>;
     moeBoundary?: number;
     strength?: number;
     seed?: number;
@@ -353,11 +484,17 @@ export interface UpscalerOptions extends AbortableOptions {
     esrganPath: string;
     offloadParamsToCpu?: boolean;
     direct?: boolean;
+    /** CPU threads. Omitted, 0 or negative = automatic. */
     nThreads?: number;
     tileSize?: number;
+    /** Linear-layer execution: 'auto', 'i8', 'raw'. */
+    linearType?: string;
 }
 
-export interface UpscaleOptions extends AbortableOptions {}
+export interface UpscaleOptions extends AbortableOptions {
+    /** Run the model this many times in a row (1-16, default 1). */
+    repeats?: number;
+}
 
 export interface ConvertOptions extends AbortableOptions {
     inputPath?: string;
@@ -397,7 +534,9 @@ export type SDVersionSlug =
     | 'flux2' | 'flux2_klein'
     | 'z_image'
     | 'ovis_image'
-    | 'unknown';
+    | 'unknown'
+    /** Model families newer than this list report upstream's own model id. */
+    | (string & {});
 
 export interface ModelMetadata {
     /** Detected version as a stable programmatic slug. */
@@ -461,9 +600,18 @@ export interface LogCallbackData {
 }
 
 export interface ProgressCallbackData {
+    /** Completed units of the current stage (sampling starts each pass at 0). */
     step: number;
+    /** Total units of the current stage. Events with an unknown total are not delivered. */
     steps: number;
+    /** Seconds: last step time while sampling, elapsed time while loading, otherwise 0. */
     time: number;
+    /** Engine stage, e.g. "sampling", "loading", "tiling". */
+    stage: string;
+    /** Optional stage detail. */
+    detail?: string;
+    /** Unit of step/steps, e.g. "steps", "tensors", "tiles", "frames". */
+    unit?: string;
 }
 
 export interface PreviewCallbackData {
@@ -498,6 +646,7 @@ export type VideoGenerationResult = SdImage[] & { audio?: SdAudio; fps: number }
 
 // --- ADetailer ---
 
+/** @deprecated ADetailer is not supported in this version; see {@link AdetailerContext}. */
 export interface AdetailerOptions extends AbortableOptions {
     /** Path to the detector model (YOLO-style face/hand detector). */
     detectorPath: string;
@@ -568,9 +717,14 @@ export class StableDiffusionContext {
     readonly isClosed: boolean;
 }
 
+/**
+ * @deprecated stable-diffusion.cpp master-1278 removed the ADetailer C API in
+ * favour of explicit DGL workflows. In this version `create()` always rejects
+ * with code 'SD_STATUS_UNSUPPORTED'.
+ */
 export class AdetailerContext {
     private constructor();
-    /** Create an ADetailer context (loads the detector model on a background thread). */
+    /** Always rejects in this version (see the class note). */
     static create(options: AdetailerOptions): Promise<AdetailerContext>;
     /**
      * Run an automatic detail-fix pass (face/hand inpaint) over an image.
@@ -587,6 +741,11 @@ export class AdetailerContext {
 export class UpscalerContext {
     private constructor();
     static create(options: UpscalerOptions): Promise<UpscalerContext>;
+    /**
+     * Upscale an image by the model's native scale ({@link getUpscaleFactor}).
+     * @param upscaleFactor Ignored: the output scale is fixed by the model
+     *   (upstream removed the unused factor argument).
+     */
     upscale(image: SdImage, upscaleFactor?: number, options?: UpscaleOptions): Promise<SdImage>;
     getUpscaleFactor(): number;
     /**
@@ -626,7 +785,7 @@ export function commit(): string;
 export interface DeviceInfo {
     /** Device name accepted by the backend / paramsBackend assignment specs (e.g. "MTL0", "CUDA0", "CPU"). */
     name: string;
-    /** Human-readable description (e.g. "Apple M3 Max"). */
+    /** Human-readable backend description of the device. */
     description: string;
 }
 

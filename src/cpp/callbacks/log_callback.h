@@ -31,7 +31,7 @@ inline Napi::Value Set(const Napi::CallbackInfo& info) {
     if (tsfn) {
         tsfn.Release();
         tsfn = Napi::ThreadSafeFunction();
-        sd_set_log_callback(nullptr, nullptr);
+        sd_set_log_callback(nullptr, nullptr, false);
     }
 
     // If null/undefined passed, just clear
@@ -50,8 +50,11 @@ inline Napi::Value Set(const Napi::CallbackInfo& info) {
         "sd_log_callback",
         0,   // unlimited queue
         1);  // one thread
+    // A registered callback must not keep the process alive on its own.
+    tsfn.Unref(env);
 
-    sd_set_log_callback(CCallback, nullptr);
+    // Synchronous delivery on the emitting thread; the TSFN makes it safe.
+    sd_set_log_callback(CCallback, nullptr, false);
     return env.Undefined();
 }
 

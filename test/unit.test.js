@@ -103,19 +103,93 @@ describe('fast error paths', () => {
         assert.equal(ok, false);
     });
 
-    it('AdetailerContext.create rejects a bad detector path', async () => {
+    it('AdetailerContext.create rejects as unsupported (removed upstream)', async () => {
         await assert.rejects(
             sd.AdetailerContext.create({ detectorPath: '/nonexistent/detector.pt' }),
-            /ADetailer/);
+            (err) => /ADetailer/.test(err.message) && err.code === 'SD_STATUS_UNSUPPORTED');
     });
 
-    it('AdetailerContext.create requires detectorPath', async () => {
-        await assert.rejects(sd.AdetailerContext.create({}), /detectorPath/);
+    it('StableDiffusionContext.create rejects a missing model with LOAD_FAILED', async () => {
+        await assert.rejects(
+            sd.StableDiffusionContext.create({ modelPath: '/nonexistent/model.safetensors' }),
+            (err) => err.code === 'SD_STATUS_LOAD_FAILED' && /model loading failed/.test(err.message));
+    });
+
+    it('StableDiffusionContext.create rejects a wrongly typed option', async () => {
+        await assert.rejects(
+            sd.StableDiffusionContext.create({ modelPath: '/nonexistent/m.safetensors', nThreads: 'four' }),
+            (err) => err.code === 'SD_STATUS_TYPE_MISMATCH' && /nThreads/.test(err.message));
+    });
+
+    it('nThreads of 0 or below means automatic instead of being rejected', async () => {
+        for (const nThreads of [-1, 0]) {
+            await assert.rejects(
+                sd.StableDiffusionContext.create({ modelPath: '/nonexistent/m.safetensors', nThreads }),
+                (err) => err.code === 'SD_STATUS_LOAD_FAILED');
+            await assert.rejects(
+                sd.UpscalerContext.create({ esrganPath: '/nonexistent/esrgan.pth', nThreads }),
+                (err) => err.code !== 'SD_STATUS_OUT_OF_RANGE');
+        }
+    });
+
+    it('StableDiffusionContext.create forwards the newer upstream options', async () => {
+        // Accepted by the engine: the only failure left is the missing model.
+        await assert.rejects(
+            sd.StableDiffusionContext.create({
+                modelPath: '/nonexistent/m.safetensors',
+                attnType: 'auto', attnScale: 1, linearType: 'auto', linearScale: 1,
+                flashAttnMode: 'auto', batchedCfg: true, disableSegmentedCompute: false,
+                maxRam: '8', vaeFormat: 'auto',
+                uncondDiffusionModelPath: '/nonexistent/u.safetensors',
+            }),
+            (err) => err.code === 'SD_STATUS_LOAD_FAILED');
+        // Reaches upstream's validation, which names the option.
+        await assert.rejects(
+            sd.StableDiffusionContext.create({ modelPath: '/nonexistent/m.safetensors', attnType: 'bogus' }),
+            (err) => err.code !== 'SD_STATUS_LOAD_FAILED' && /attnType/.test(err.message));
+        await assert.rejects(
+            sd.StableDiffusionContext.create({ modelPath: '/nonexistent/m.safetensors', vaeFormat: 'bogus' }),
+            (err) => err.code !== 'SD_STATUS_LOAD_FAILED' && /vaeFormat/.test(err.message));
+    });
+
+    it('registered callbacks do not keep the process alive', () => {
+        const { spawnSync } = require('child_process');
+        const entry = JSON.stringify(require.resolve('..'));
+        const res = spawnSync(process.execPath, ['-e',
+            `const sd = require(${entry});` +
+            'sd.setLogCallback(() => {}); sd.setProgressCallback(() => {});' +
+            "sd.setPreviewCallback(() => {}, { mode: 'proj' });"], { timeout: 20000 });
+        assert.equal(res.error, undefined, 'child process did not exit on its own');
+        assert.equal(res.status, 0);
+    });
+
+    it('StableDiffusionContext.create rejects options removed upstream', async () => {
+        await assert.rejects(
+            sd.StableDiffusionContext.create({ modelPath: '/x.safetensors', photoMakerPath: '/pm.bin' }),
+            (err) => err.code === 'SD_STATUS_UNSUPPORTED' && /photoMakerPath/.test(err.message));
+        await assert.rejects(
+            sd.StableDiffusionContext.create({ modelPath: '/x.safetensors', prediction: 'flux2_flow' }),
+            (err) => err.code === 'SD_STATUS_UNSUPPORTED' && /flux2_flow/.test(err.message));
+    });
+
+    it('StableDiffusionContext.create reports an invalid enum value from upstream', async () => {
+        await assert.rejects(
+            sd.StableDiffusionContext.create({ modelPath: '/x.safetensors', rngType: 'not-an-rng' }),
+            (err) => typeof err.code === 'string' && /rng_type/.test(err.message));
     });
 
     it('UpscalerContext.create rejects a bad model path', async () => {
         await assert.rejects(
-            sd.UpscalerContext.create({ esrganPath: '/nonexistent/esrgan.pth' }));
+            sd.UpscalerContext.create({ esrganPath: '/nonexistent/esrgan.pth' }),
+            (err) => typeof err.code === 'string');
+    });
+
+    it('UpscalerContext.create requires esrganPath', async () => {
+        await assert.rejects(sd.UpscalerContext.create({}), /esrganPath/);
+    });
+
+    it('setPreviewCallback rejects an unknown preview mode', () => {
+        assert.throws(() => sd.setPreviewCallback(() => {}, { mode: 'bogus' }), /Preview mode/);
     });
 });
 
@@ -130,7 +204,31 @@ describe('preprocessCanny', () => {
                 data[o] = data[o + 1] = data[o + 2] = 255;
             }
         }
+        const before = Buffer.from(data);
         const ok = sd.preprocessCanny({ width: w, height: h, channel: c, data });
-        assert.equal(typeof ok, 'boolean');
+        assert.equal(ok, true);
+        assert.ok(!data.equals(before), 'canny did not modify the buffer in place');
+        // The edge sits at the half-width column; flat regions away from it
+        // must come out black.
+        let edgeHits = 0;
+        for (let y = 2; y < h - 2; y++) {
+            assert.equal(data[(y * w + 3) * c], 0, 'flat left region should be black');
+            for (let x = w / 2 - 2; x <= w / 2 + 1; x++) if (data[(y * w + x) * c] > 0) edgeHits++;
+        }
+        assert.ok(edgeHits > 0, 'no edge pixels detected');
+    });
+
+    it('returns false for out-of-range thresholds and leaves pixels untouched', () => {
+        const data = Buffer.alloc(8 * 8 * 3, 7);
+        const ok = sd.preprocessCanny({ width: 8, height: 8, channel: 3, data },
+            { lowThreshold: 0.9, highThreshold: 0.2 });
+        assert.equal(ok, false);
+        assert.ok(data.every((v) => v === 7));
+    });
+
+    it('throws on a buffer shorter than width*height*channel', () => {
+        assert.throws(
+            () => sd.preprocessCanny({ width: 64, height: 64, channel: 3, data: Buffer.alloc(10) }),
+            /expected 12288/);
     });
 });

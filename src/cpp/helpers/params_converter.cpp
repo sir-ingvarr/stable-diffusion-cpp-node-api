@@ -1,509 +1,617 @@
 #include "params_converter.h"
 
-#include "image_helpers.h"
-
 #include <cmath>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "image_helpers.h"
 
 namespace ParamsConverter {
 
-static sd_tiling_params_t ToTilingParams(const Napi::Object& obj, StringStore& ss) {
-    sd_tiling_params_t tp = {};
-    tp.target_overlap = 0.5f;
-    if (!obj.Has("vaeTiling")) return tp;
-    Napi::Value val = obj.Get("vaeTiling");
-    if (!val.IsObject()) return tp;
-    Napi::Object t = val.As<Napi::Object>();
-    tp.enabled = GetBool(t, "enabled", false);
-    tp.temporal_tiling = GetBool(t, "temporalTiling", false);
-    // Upstream renamed tile_size_x/y → _w/_h and rel_size_x/y → _w/_h; the JS
-    // names stay as-is for back-compat.
-    tp.tile_size_w = GetInt(t, "tileSizeX", 0);
-    tp.tile_size_h = GetInt(t, "tileSizeY", 0);
-    tp.target_overlap = static_cast<float>(GetDouble(t, "targetOverlap", 0.5));
-    tp.rel_size_w = static_cast<float>(GetDouble(t, "relSizeX", 0.0));
-    tp.rel_size_h = static_cast<float>(GetDouble(t, "relSizeY", 0.0));
-    tp.extra_tiling_args = ss.add(t, "extraTilingArgs");
-    return tp;
-}
+namespace {
 
-static sd_cache_params_t ToCacheParams(const Napi::Object& obj, StringStore& ss) {
-    sd_cache_params_t cp;
-    sd_cache_params_init(&cp);
-    if (!obj.Has("cache")) return cp;
-    Napi::Value val = obj.Get("cache");
-    if (!val.IsObject()) return cp;
-    Napi::Object c = val.As<Napi::Object>();
+// Reads one JS option object into a builder. `path` prefixes error messages
+// (e.g. "sampleParams.guidance") so failures name the exact JS option.
+class Reader {
+  public:
+    Reader(Napi::Object obj, std::string path, Native::OptBuilder& b)
+        : obj_(obj), path_(std::move(path)), b_(b) {}
 
-    // mode: string → enum
-    if (c.Has("mode")) {
-        Napi::Value mv = c.Get("mode");
-        if (mv.IsString()) {
-            std::string ms = mv.As<Napi::String>().Utf8Value();
-            if (ms == "disabled") cp.mode = SD_CACHE_DISABLED;
-            else if (ms == "easycache") cp.mode = SD_CACHE_EASYCACHE;
-            else if (ms == "ucache") cp.mode = SD_CACHE_UCACHE;
-            else if (ms == "dbcache") cp.mode = SD_CACHE_DBCACHE;
-            else if (ms == "taylorseer") cp.mode = SD_CACHE_TAYLORSEER;
-            else if (ms == "cachedit") cp.mode = SD_CACHE_CACHE_DIT;
-            else if (ms == "spectrum") cp.mode = SD_CACHE_SPECTRUM;
+    Native::OptBuilder& builder() { return b_; }
+
+    std::string Name(const char* js) const { return path_.empty() ? js : path_ + "." + js; }
+
+    // Supplied = present and neither undefined nor null.
+    bool Has(const char* js) const {
+        Napi::Value v = obj_.Get(js);
+        return !v.IsUndefined() && !v.IsNull();
+    }
+
+    Napi::Value Get(const char* js) const { return obj_.Get(js); }
+
+    // Nested option object; returns false (and leaves `out` alone) when absent.
+    bool Child(const char* js, Napi::Object& out) {
+        if (!Has(js)) return false;
+        Napi::Value v = obj_.Get(js);
+        if (!v.IsObject() || v.IsArray()) {
+            TypeError(js, "an object");
+            return false;
+        }
+        out = v.As<Napi::Object>();
+        return true;
+    }
+
+    bool ReadString(const char* js, std::string& out) {
+        if (!Has(js)) return false;
+        Napi::Value v = obj_.Get(js);
+        if (!v.IsString()) return TypeError(js, "a string");
+        out = v.As<Napi::String>().Utf8Value();
+        return true;
+    }
+
+    bool ReadBool(const char* js, bool& out) {
+        if (!Has(js)) return false;
+        Napi::Value v = obj_.Get(js);
+        if (!v.IsBoolean()) return TypeError(js, "a boolean");
+        out = v.As<Napi::Boolean>().Value();
+        return true;
+    }
+
+    bool ReadNumber(const char* js, double& out) {
+        if (!Has(js)) return false;
+        Napi::Value v = obj_.Get(js);
+        if (!v.IsNumber()) return TypeError(js, "a number");
+        out = v.As<Napi::Number>().DoubleValue();
+        return true;
+    }
+
+    // Empty strings are treated as omitted: the previous C API read "" as
+    // "not configured" for paths and modes, while the new setters would
+    // store it as an explicit (usually invalid) value.
+    void String(const char* js, const char* key) {
+        std::string s;
+        if (ReadString(js, s) && !s.empty()) {
+            b_.Label(Name(js));
+            b_.SetString(key, s);
         }
     }
-    cp.reuse_threshold = static_cast<float>(GetDouble(c, "reuseThreshold", cp.reuse_threshold));
-    cp.start_percent = static_cast<float>(GetDouble(c, "startPercent", cp.start_percent));
-    cp.end_percent = static_cast<float>(GetDouble(c, "endPercent", cp.end_percent));
-    cp.error_decay_rate = static_cast<float>(GetDouble(c, "errorDecayRate", cp.error_decay_rate));
-    cp.use_relative_threshold = GetBool(c, "useRelativeThreshold", cp.use_relative_threshold);
-    cp.reset_error_on_compute = GetBool(c, "resetErrorOnCompute", cp.reset_error_on_compute);
-    cp.Fn_compute_blocks = GetInt(c, "fnComputeBlocks", cp.Fn_compute_blocks);
-    cp.Bn_compute_blocks = GetInt(c, "bnComputeBlocks", cp.Bn_compute_blocks);
-    cp.residual_diff_threshold = static_cast<float>(GetDouble(c, "residualDiffThreshold", cp.residual_diff_threshold));
-    cp.max_warmup_steps = GetInt(c, "maxWarmupSteps", cp.max_warmup_steps);
-    cp.max_cached_steps = GetInt(c, "maxCachedSteps", cp.max_cached_steps);
-    cp.max_continuous_cached_steps = GetInt(c, "maxContinuousCachedSteps", cp.max_continuous_cached_steps);
-    cp.taylorseer_n_derivatives = GetInt(c, "taylorseerNDerivatives", cp.taylorseer_n_derivatives);
-    cp.taylorseer_skip_interval = GetInt(c, "taylorseerSkipInterval", cp.taylorseer_skip_interval);
-    cp.scm_mask = ss.add(c, "scmMask");
-    cp.scm_policy_dynamic = GetBool(c, "scmPolicyDynamic", cp.scm_policy_dynamic);
-    cp.spectrum_w = static_cast<float>(GetDouble(c, "spectrumW", cp.spectrum_w));
-    cp.spectrum_m = GetInt(c, "spectrumM", cp.spectrum_m);
-    cp.spectrum_lam = static_cast<float>(GetDouble(c, "spectrumLam", cp.spectrum_lam));
-    cp.spectrum_window_size = GetInt(c, "spectrumWindowSize", cp.spectrum_window_size);
-    cp.spectrum_flex_window = static_cast<float>(GetDouble(c, "spectrumFlexWindow", cp.spectrum_flex_window));
-    cp.spectrum_warmup_steps = GetInt(c, "spectrumWarmupSteps", cp.spectrum_warmup_steps);
-    cp.spectrum_stop_percent = static_cast<float>(GetDouble(c, "spectrumStopPercent", cp.spectrum_stop_percent));
-    return cp;
-}
 
-static sd_hires_params_t ToHiresParams(const Napi::Object& obj, StringStore& ss) {
-    sd_hires_params_t hp;
-    sd_hires_params_init(&hp);
-    if (!obj.Has("hires")) return hp;
-    Napi::Value val = obj.Get("hires");
-    if (!val.IsObject()) return hp;
-    Napi::Object h = val.As<Napi::Object>();
-
-    hp.enabled = GetBool(h, "enabled", hp.enabled);
-    // Upstream's str_to_sd_hires_upscaler matches against display names
-    // ("Lanczos", "Latent (nearest)", ...) — not the snake_case tokens we
-    // expose. Dispatch ourselves so JS users get the clean names.
-    if (h.Has("upscaler")) {
-        Napi::Value uv = h.Get("upscaler");
-        if (uv.IsString()) {
-            std::string us = uv.As<Napi::String>().Utf8Value();
-            if (us == "none") hp.upscaler = SD_HIRES_UPSCALER_NONE;
-            else if (us == "latent") hp.upscaler = SD_HIRES_UPSCALER_LATENT;
-            else if (us == "latent_nearest") hp.upscaler = SD_HIRES_UPSCALER_LATENT_NEAREST;
-            else if (us == "latent_nearest_exact") hp.upscaler = SD_HIRES_UPSCALER_LATENT_NEAREST_EXACT;
-            else if (us == "latent_antialiased") hp.upscaler = SD_HIRES_UPSCALER_LATENT_ANTIALIASED;
-            else if (us == "latent_bicubic") hp.upscaler = SD_HIRES_UPSCALER_LATENT_BICUBIC;
-            else if (us == "latent_bicubic_antialiased") hp.upscaler = SD_HIRES_UPSCALER_LATENT_BICUBIC_ANTIALIASED;
-            else if (us == "lanczos") hp.upscaler = SD_HIRES_UPSCALER_LANCZOS;
-            else if (us == "nearest") hp.upscaler = SD_HIRES_UPSCALER_NEAREST;
-            else if (us == "model") hp.upscaler = SD_HIRES_UPSCALER_MODEL;
+    void Bool(const char* js, const char* key) {
+        bool v;
+        if (ReadBool(js, v)) {
+            b_.Label(Name(js));
+            b_.SetBool(key, v);
         }
     }
-    hp.model_path = ss.add(h, "modelPath");
-    hp.scale = static_cast<float>(GetDouble(h, "scale", hp.scale));
-    hp.target_width = GetInt(h, "targetWidth", hp.target_width);
-    hp.target_height = GetInt(h, "targetHeight", hp.target_height);
-    hp.steps = GetInt(h, "steps", hp.steps);
-    hp.denoising_strength = static_cast<float>(GetDouble(h, "denoisingStrength", hp.denoising_strength));
-    hp.upscale_tile_size = GetInt(h, "upscaleTileSize", hp.upscale_tile_size);
-    return hp;
-}
 
-static void ExtractLoras(const Napi::Object& obj, StringStore& ss, ArrayStore& as,
-                         const sd_lora_t** out_loras, uint32_t* out_count) {
-    *out_loras = nullptr;
-    *out_count = 0;
-    if (!obj.Has("loras")) return;
-    Napi::Value val = obj.Get("loras");
-    if (!val.IsArray()) return;
-    Napi::Array arr = val.As<Napi::Array>();
-    uint32_t len = arr.Length();
-    if (len == 0) return;
-
-    as.lora_arrays.emplace_back();
-    auto& vec = as.lora_arrays.back();
-    vec.resize(len);
-
-    for (uint32_t i = 0; i < len; i++) {
-        Napi::Object lo = arr.Get(i).As<Napi::Object>();
-        vec[i].path = ss.add(lo, "path");
-        vec[i].multiplier = static_cast<float>(GetDouble(lo, "multiplier", 1.0));
-        vec[i].is_high_noise = GetBool(lo, "isHighNoise", false);
+    // Integers truncate toward zero like the previous Int32Value() reads.
+    // `skip_zero` keeps 0 meaning "automatic" for keys where the previous C
+    // API treated 0 as unset but the new setters reject it.
+    void Int(const char* js, const char* key, bool skip_zero = false) {
+        double d;
+        if (!ReadNumber(js, d)) return;
+        if (!std::isfinite(d)) {
+            TypeError(js, "a finite number");
+            return;
+        }
+        const int64_t v = static_cast<int64_t>(std::trunc(d));
+        if (skip_zero && v == 0) return;
+        b_.Label(Name(js));
+        b_.SetInt(key, v);
     }
-    *out_loras = vec.data();
-    *out_count = len;
-}
 
-static sd_slg_params_t ToSlgParams(const Napi::Object& obj, ArrayStore& as) {
-    sd_slg_params_t slg = {};
-    slg.layer_count = 0;
-    slg.layer_start = 0.01f;
-    slg.layer_end = 0.2f;
-    slg.scale = 0.f;
-    if (!obj.Has("slg")) return slg;
-    Napi::Value val = obj.Get("slg");
-    if (!val.IsObject()) return slg;
-    Napi::Object s = val.As<Napi::Object>();
+    // Thread counts: zero and negative values meant "automatic" in the
+    // previous C API (and -1 is the usual idiom); the new setter requires
+    // >= 1, so those keep the library default instead of being rejected.
+    void ThreadCount(const char* js, const char* key) {
+        double d;
+        if (!ReadNumber(js, d)) return;
+        if (std::isnan(d)) {
+            TypeError(js, "a finite number");
+            return;
+        }
+        if (d < 1) return;
+        b_.Label(Name(js));
+        b_.SetInt(key, static_cast<int64_t>(std::trunc(d)));
+    }
 
-    slg.layer_start = static_cast<float>(GetDouble(s, "layerStart", slg.layer_start));
-    slg.layer_end = static_cast<float>(GetDouble(s, "layerEnd", slg.layer_end));
-    slg.scale = static_cast<float>(GetDouble(s, "scale", slg.scale));
+    // Non-finite values keep the library default (the previous structs used
+    // INFINITY as the "automatic" sentinel for eta / flow shift).
+    void Float(const char* js, const char* key, bool skip_zero = false) {
+        double d;
+        if (!ReadNumber(js, d) || !std::isfinite(d)) return;
+        if (skip_zero && d == 0.0) return;
+        b_.Label(Name(js));
+        b_.SetFloat(key, d);
+    }
 
-    if (s.Has("layers") && s.Get("layers").IsArray()) {
-        Napi::Array layers = s.Get("layers").As<Napi::Array>();
-        uint32_t len = layers.Length();
-        if (len > 0) {
-            as.int_arrays.emplace_back();
-            auto& vec = as.int_arrays.back();
-            vec.resize(len);
-            for (uint32_t i = 0; i < len; i++) {
-                vec[i] = layers.Get(i).As<Napi::Number>().Int32Value();
+    void Image(const char* js, const char* key) {
+        if (!Has(js)) return;
+        std::string error;
+        Native::TensorPtr t = ImageHelpers::ToTensor(obj_.Get(js), Name(js), error);
+        if (!t) {
+            b_.Fail(SD_STATUS_INVALID_ARGUMENT, error);
+            return;
+        }
+        b_.Label(Name(js));
+        b_.SetTensor(key, t.get());  // the option retains the tensor
+    }
+
+    void ImageList(const char* js, const char* key) {
+        Napi::Array arr;
+        if (!Array(js, arr) || arr.Length() == 0) return;
+        std::vector<Native::TensorPtr> owned;
+        std::vector<const sd_tensor_t*> ptrs;
+        for (uint32_t i = 0; i < arr.Length(); i++) {
+            std::string error;
+            Native::TensorPtr t = ImageHelpers::ToTensor(arr.Get(i), Name(js) + "[" + std::to_string(i) + "]", error);
+            if (!t) {
+                b_.Fail(SD_STATUS_INVALID_ARGUMENT, error);
+                return;
             }
-            slg.layers = vec.data();
-            slg.layer_count = len;
+            ptrs.push_back(t.get());
+            owned.push_back(std::move(t));
         }
+        b_.Label(Name(js));
+        b_.SetTensors(key, ptrs);
     }
-    return slg;
+
+    // Equal-sized frames packed into one U8 [C, W, H, T] tensor.
+    void FrameSequence(const char* js, const char* key) {
+        Napi::Array arr;
+        if (!Array(js, arr) || arr.Length() == 0) return;
+        std::vector<ImageHelpers::ImageView> views(arr.Length());
+        std::vector<const void*> chunks;
+        for (uint32_t i = 0; i < arr.Length(); i++) {
+            std::string error;
+            if (!ImageHelpers::ReadImage(arr.Get(i), Name(js) + "[" + std::to_string(i) + "]", views[i], error)) {
+                b_.Fail(SD_STATUS_INVALID_ARGUMENT, error);
+                return;
+            }
+            if (views[i].width != views[0].width || views[i].height != views[0].height ||
+                views[i].channel != views[0].channel) {
+                b_.Fail(SD_STATUS_INVALID_ARGUMENT, Name(js) + ": all frames must share width, height and channel");
+                return;
+            }
+            chunks.push_back(views[i].data);
+        }
+        const int64_t shape[4] = {views[0].channel, views[0].width, views[0].height,
+                                  static_cast<int64_t>(arr.Length())};
+        Native::TensorPtr t(sd_tensor_create_from_chunks(SD_TENSOR_U8, 4, shape, chunks.data(), chunks.size(),
+                                                         views[0].bytes));
+        if (!t) {
+            b_.Fail(SD_STATUS_INVALID_ARGUMENT,
+                    Native::Failure::Capture(SD_STATUS_INVALID_ARGUMENT).Describe(Name(js) + ": tensor creation failed"));
+            return;
+        }
+        b_.Label(Name(js));
+        b_.SetTensor(key, t.get());
+    }
+
+    void Floats(const char* js, const char* key) {
+        Napi::Array arr;
+        if (!Array(js, arr) || arr.Length() == 0) return;
+        std::vector<float> values(arr.Length());
+        for (uint32_t i = 0; i < arr.Length(); i++) {
+            Napi::Value v = arr.Get(i);
+            if (!v.IsNumber()) {
+                TypeError(js, "an array of numbers");
+                return;
+            }
+            values[i] = v.As<Napi::Number>().FloatValue();
+        }
+        b_.Label(Name(js));
+        b_.SetFloats(key, values);
+    }
+
+    void Loras(const char* js, const char* key) {
+        Napi::Array arr;
+        if (!Array(js, arr) || arr.Length() == 0) return;
+        std::vector<std::string> paths(arr.Length());
+        std::vector<sd_lora_t> loras(arr.Length());
+        for (uint32_t i = 0; i < arr.Length(); i++) {
+            Napi::Value v = arr.Get(i);
+            const std::string item = Name(js) + "[" + std::to_string(i) + "]";
+            if (!v.IsObject()) {
+                b_.Fail(SD_STATUS_TYPE_MISMATCH, "option '" + item + "' must be an object { path, multiplier? }");
+                return;
+            }
+            Reader r(v.As<Napi::Object>(), item, b_);
+            if (!r.ReadString("path", paths[i]) || paths[i].empty()) {
+                if (b_.ok()) b_.Fail(SD_STATUS_INVALID_ARGUMENT, "option '" + item + ".path' is required");
+                return;
+            }
+            double mult = 1.0;
+            r.ReadNumber("multiplier", mult);
+            bool high = false;
+            r.ReadBool("isHighNoise", high);
+            if (!b_.ok()) return;
+            loras[i].path = paths[i].c_str();
+            loras[i].multiplier = static_cast<float>(mult);
+            loras[i].is_high_noise = high;
+        }
+        b_.Label(Name(js));
+        b_.SetLoras(key, loras);  // the setter copies the paths
+    }
+
+    void Embeddings(const char* js, const char* key) {
+        Napi::Array arr;
+        if (!Array(js, arr) || arr.Length() == 0) return;
+        std::vector<std::string> names(arr.Length()), paths(arr.Length());
+        std::vector<sd_embedding_t> embeddings(arr.Length());
+        for (uint32_t i = 0; i < arr.Length(); i++) {
+            Napi::Value v = arr.Get(i);
+            const std::string item = Name(js) + "[" + std::to_string(i) + "]";
+            if (!v.IsObject()) {
+                b_.Fail(SD_STATUS_TYPE_MISMATCH, "option '" + item + "' must be an object { name, path }");
+                return;
+            }
+            Reader r(v.As<Napi::Object>(), item, b_);
+            r.ReadString("name", names[i]);
+            r.ReadString("path", paths[i]);
+            if (!b_.ok()) return;
+            embeddings[i].name = names[i].c_str();
+            embeddings[i].path = paths[i].c_str();
+        }
+        b_.Label(Name(js));
+        b_.SetEmbeddings(key, embeddings);
+    }
+
+    // Rejects an option whose feature upstream moved to DGL-only workflows.
+    void Removed(const char* js, const std::string& feature) {
+        b_.Fail(SD_STATUS_UNSUPPORTED,
+                "option '" + Name(js) + "' is no longer supported: " + feature +
+                    " moved to explicit DGL workflows in stable-diffusion.cpp master-1278 "
+                    "and is not available in this version");
+    }
+
+  private:
+    bool Array(const char* js, Napi::Array& out) {
+        if (!Has(js)) return false;
+        Napi::Value v = obj_.Get(js);
+        if (!v.IsArray()) return TypeError(js, "an array");
+        out = v.As<Napi::Array>();
+        return true;
+    }
+
+    bool TypeError(const char* js, const char* expected) {
+        b_.Fail(SD_STATUS_TYPE_MISMATCH, "option '" + Name(js) + "' must be " + expected);
+        return false;
+    }
+
+    Napi::Object obj_;
+    std::string path_;
+    Native::OptBuilder& b_;
+};
+
+void Guidance(Reader& s) {
+    Napi::Object g;
+    if (!s.Child("guidance", g)) return;
+    Reader r(g, s.Name("guidance"), s.builder());
+    r.Float("txtCfg", "sample.guidance.txt_cfg");
+    r.Float("imgCfg", "sample.guidance.img_cfg");
+    r.Float("distilledGuidance", "sample.guidance.distilled_guidance");
+
+    // An slg object that does nothing (scale 0, no layers) stays accepted so
+    // option objects built from the old defaults keep working.
+    Napi::Object slg;
+    if (r.Child("slg", slg)) {
+        Reader sr(slg, r.Name("slg"), r.builder());
+        double scale = 0.0;
+        sr.ReadNumber("scale", scale);
+        Napi::Value layers = slg.Get("layers");
+        const bool has_layers = layers.IsArray() && layers.As<Napi::Array>().Length() > 0;
+        if (scale != 0.0 || has_layers) r.Removed("slg", "skip-layer guidance (SLG)");
+    }
 }
 
-sd_sample_params_t ToSampleParams(const Napi::Object& opts, StringStore& ss, ArrayStore& as) {
-    sd_sample_params_t sp;
-    sd_sample_params_init(&sp);
-
-    if (!opts.Has("sampleParams")) return sp;
-    Napi::Value val = opts.Get("sampleParams");
-    if (!val.IsObject()) return sp;
-    Napi::Object s = val.As<Napi::Object>();
-
-    // guidance
-    if (s.Has("guidance") && s.Get("guidance").IsObject()) {
-        Napi::Object g = s.Get("guidance").As<Napi::Object>();
-        sp.guidance.txt_cfg = static_cast<float>(GetDouble(g, "txtCfg", sp.guidance.txt_cfg));
-        sp.guidance.img_cfg = static_cast<float>(GetDouble(g, "imgCfg", sp.guidance.img_cfg));
-        sp.guidance.distilled_guidance = static_cast<float>(GetDouble(g, "distilledGuidance", sp.guidance.distilled_guidance));
-        sp.guidance.slg = ToSlgParams(g, as);
-    }
-
-    sp.scheduler = GetEnum<scheduler_t>(s, "scheduler", sp.scheduler, str_to_scheduler);
-    sp.sample_method = GetEnum<sample_method_t>(s, "sampleMethod", sp.sample_method, str_to_sample_method);
-    sp.sample_steps = GetInt(s, "sampleSteps", sp.sample_steps);
-    sp.eta = static_cast<float>(GetDouble(s, "eta", sp.eta));
-    sp.shifted_timestep = GetInt(s, "shiftedTimestep", sp.shifted_timestep);
-    sp.flow_shift = static_cast<float>(GetDouble(s, "flowShift", sp.flow_shift));
-
-    // custom sigmas
-    if (s.Has("customSigmas") && s.Get("customSigmas").IsArray()) {
-        Napi::Array sigArr = s.Get("customSigmas").As<Napi::Array>();
-        uint32_t len = sigArr.Length();
-        if (len > 0) {
-            as.float_arrays.emplace_back();
-            auto& vec = as.float_arrays.back();
-            vec.resize(len);
-            for (uint32_t i = 0; i < len; i++) {
-                vec[i] = sigArr.Get(i).As<Napi::Number>().FloatValue();
-            }
-            sp.custom_sigmas = vec.data();
-            sp.custom_sigmas_count = static_cast<int>(len);
-        }
-    }
-
-    return sp;
+void SampleParams(Reader& r) {
+    Napi::Object sp;
+    if (!r.Child("sampleParams", sp)) return;
+    Reader s(sp, "sampleParams", r.builder());
+    Guidance(s);
+    s.String("scheduler", "sample.scheduler");
+    s.String("sampleMethod", "sample.method");
+    s.Int("sampleSteps", "sample.steps");
+    s.Float("eta", "sample.eta");
+    s.Float("flowShift", "sample.flow_shift");
+    s.Floats("customSigmas", "sample.sigmas");
+    s.String("extraArgs", "sample.args");
+    double shifted = 0.0;
+    if (s.ReadNumber("shiftedTimestep", shifted) && shifted != 0.0) s.Removed("shiftedTimestep", "timestep shifting");
 }
 
-static sd_pm_params_t ToPmParams(const Napi::Object& obj, StringStore& ss, ArrayStore& as) {
-    sd_pm_params_t pm = {nullptr, 0, nullptr, 20.f};
-    if (!obj.Has("photoMaker")) return pm;
-    Napi::Value val = obj.Get("photoMaker");
-    if (!val.IsObject()) return pm;
-    Napi::Object p = val.As<Napi::Object>();
-
-    pm.id_embed_path = ss.add(p, "idEmbedPath");
-    pm.style_strength = static_cast<float>(GetDouble(p, "styleStrength", 20.f));
-
-    if (p.Has("idImages") && p.Get("idImages").IsArray()) {
-        Napi::Array arr = p.Get("idImages").As<Napi::Array>();
-        uint32_t len = arr.Length();
-        if (len > 0) {
-            as.image_arrays.emplace_back();
-            auto& images = as.image_arrays.back();
-            images.resize(len);
-            for (uint32_t i = 0; i < len; i++) {
-                images[i] = ImageHelpers::ExtractImage(arr.Get(i).As<Napi::Object>(), as);
-            }
-            pm.id_images = images.data();
-            pm.id_images_count = static_cast<int>(len);
-        }
-    }
-    return pm;
+void Tiling(Reader& r) {
+    Napi::Object t;
+    if (!r.Child("vaeTiling", t)) return;
+    Reader v(t, "vaeTiling", r.builder());
+    v.Bool("enabled", "vae_tiling.enabled");
+    v.Bool("temporalTiling", "vae_tiling.temporal_tiling");
+    // The JS names keep the older _x/_y spelling.
+    v.Int("tileSizeX", "vae_tiling.tile_size_w", true);
+    v.Int("tileSizeY", "vae_tiling.tile_size_h", true);
+    v.Float("targetOverlap", "vae_tiling.target_overlap");
+    v.Float("relSizeX", "vae_tiling.rel_size_w", true);
+    v.Float("relSizeY", "vae_tiling.rel_size_h", true);
+    v.String("extraTilingArgs", "vae_tiling.extra_tiling_args");
 }
 
-sd_ctx_params_t ToCtxParams(const Napi::Object& opts, StringStore& ss, ArrayStore& as) {
-    sd_ctx_params_t p;
-    sd_ctx_params_init(&p);
+void Cache(Reader& r) {
+    Napi::Object c;
+    if (!r.Child("cache", c)) return;
+    Reader v(c, "cache", r.builder());
+    std::string mode;
+    if (v.ReadString("mode", mode) && !mode.empty()) {
+        if (mode == "cachedit") mode = "cache_dit";  // previous JS spelling
+        v.builder().Label(v.Name("mode"));
+        v.builder().SetString("cache.mode", mode);
+    }
+    v.Float("reuseThreshold", "cache.reuse_threshold");
+    v.Float("startPercent", "cache.start_percent");
+    v.Float("endPercent", "cache.end_percent");
+    v.Float("errorDecayRate", "cache.error_decay_rate");
+    v.Bool("useRelativeThreshold", "cache.use_relative_threshold");
+    v.Bool("resetErrorOnCompute", "cache.reset_error_on_compute");
+    v.Int("fnComputeBlocks", "cache.fn_compute_blocks");
+    v.Int("bnComputeBlocks", "cache.bn_compute_blocks");
+    v.Float("residualDiffThreshold", "cache.residual_diff_threshold");
+    v.Int("maxWarmupSteps", "cache.max_warmup_steps");
+    v.Int("maxCachedSteps", "cache.max_cached_steps");
+    v.Int("maxContinuousCachedSteps", "cache.max_continuous_cached_steps");
+    v.Int("taylorseerNDerivatives", "cache.taylorseer_n_derivatives");
+    v.Int("taylorseerSkipInterval", "cache.taylorseer_skip_interval");
+    v.String("scmMask", "cache.scm_mask");
+    // Upstream bug (docs/UPSTREAM_BUGS.md #5): the setter accepts
+    // cache.scm_policy_dynamic but the generated DGL rejects it, and the
+    // runtime always behaves as `true`. Forwarding nothing for `true` is
+    // therefore exact; `false` cannot be honoured.
+    bool scm_dynamic;
+    if (v.ReadBool("scmPolicyDynamic", scm_dynamic) && !scm_dynamic)
+        v.builder().Fail(SD_STATUS_UNSUPPORTED,
+                         "option 'cache.scmPolicyDynamic': false is not honoured by stable-diffusion.cpp "
+                         "master-1278 (the engine always uses the dynamic policy)");
+    v.Float("spectrumW", "cache.spectrum_w");
+    v.Int("spectrumM", "cache.spectrum_m");
+    v.Float("spectrumLam", "cache.spectrum_lam");
+    v.Int("spectrumWindowSize", "cache.spectrum_window_size");
+    v.Float("spectrumFlexWindow", "cache.spectrum_flex_window");
+    v.Int("spectrumWarmupSteps", "cache.spectrum_warmup_steps");
+    v.Float("spectrumStopPercent", "cache.spectrum_stop_percent");
+}
 
-    p.model_path = ss.add(opts, "modelPath");
-    p.clip_l_path = ss.add(opts, "clipLPath");
-    p.clip_g_path = ss.add(opts, "clipGPath");
-    p.clip_vision_path = ss.add(opts, "clipVisionPath");
-    p.t5xxl_path = ss.add(opts, "t5xxlPath");
-    p.llm_path = ss.add(opts, "llmPath");
-    p.llm_vision_path = ss.add(opts, "llmVisionPath");
-    p.diffusion_model_path = ss.add(opts, "diffusionModelPath");
-    p.high_noise_diffusion_model_path = ss.add(opts, "highNoiseDiffusionModelPath");
-    p.vae_path = ss.add(opts, "vaePath");
-    p.taesd_path = ss.add(opts, "taesdPath");
-    p.control_net_path = ss.add(opts, "controlNetPath");
-    p.photo_maker_path = ss.add(opts, "photoMakerPath");
-    p.tensor_type_rules = ss.add(opts, "tensorTypeRules");
+void Hires(Reader& r) {
+    Napi::Object h;
+    if (!r.Child("hires", h)) return;
+    Reader v(h, "hires", r.builder());
+    v.Bool("enabled", "hires.enabled");
+    v.String("upscaler", "hires.upscaler");  // upstream now takes the snake_case names directly
+    v.String("modelPath", "hires.model_path");
+    v.Float("scale", "hires.scale");
+    v.Int("targetWidth", "hires.target_width");
+    v.Int("targetHeight", "hires.target_height");
+    v.Int("steps", "hires.steps");
+    v.Float("denoisingStrength", "hires.denoising_strength");
+    v.Int("upscaleTileSize", "hires.upscale_tile_size", true);
+    v.Floats("customSigmas", "hires.sigmas");
+}
 
-    // embeddings
-    if (opts.Has("embeddings") && opts.Get("embeddings").IsArray()) {
-        Napi::Array arr = opts.Get("embeddings").As<Napi::Array>();
-        uint32_t len = arr.Length();
-        if (len > 0) {
-            as.embedding_arrays.emplace_back();
-            auto& vec = as.embedding_arrays.back();
-            vec.resize(len);
-            for (uint32_t i = 0; i < len; i++) {
-                Napi::Object e = arr.Get(i).As<Napi::Object>();
-                vec[i].name = ss.add(e, "name");
-                vec[i].path = ss.add(e, "path");
-            }
-            p.embeddings = vec.data();
-            p.embedding_count = len;
+// Fields shared by image and video generation.
+void CommonGeneration(Reader& r) {
+    r.String("prompt", "prompt");
+    r.String("negativePrompt", "negative_prompt");
+    r.Int("clipSkip", "clip_skip");
+    r.Int("width", "width");
+    r.Int("height", "height");
+    r.Float("strength", "strength");
+    r.Int("seed", "seed");
+    r.Bool("circularX", "circular_x");
+    r.Bool("circularY", "circular_y");
+    r.Image("initImage", "init_image");
+    r.Loras("loras", "loras");
+    SampleParams(r);
+    Tiling(r);
+    Cache(r);
+}
+
+}  // namespace
+
+Native::OptBuilder BuildContextOptions(const Napi::Object& opts) {
+    Native::OptBuilder b(sd_ctx_opt_create());
+    Reader r(opts, "", b);
+
+    r.String("modelPath", "model_path");
+    r.String("clipLPath", "clip_l_path");
+    r.String("clipGPath", "clip_g_path");
+    r.String("clipVisionPath", "clip_vision_path");
+    r.String("t5xxlPath", "t5xxl_path");
+    r.String("llmPath", "llm_path");
+    r.String("llmVisionPath", "llm_vision_path");
+    r.String("diffusionModelPath", "diffusion_model_path");
+    r.String("highNoiseDiffusionModelPath", "high_noise_diffusion_model_path");
+    r.String("uncondDiffusionModelPath", "uncond_diffusion_model_path");
+    r.String("audioEncoderPath", "audio_encoder_path");
+    r.String("audioVaePath", "audio_vae_path");
+    r.String("embeddingsConnectorsPath", "embeddings_connectors_path");
+    r.String("vaeFormat", "vae_format");
+    r.String("vaePath", "vae_path");
+    r.String("taesdPath", "taesd_path");
+    r.String("controlNetPath", "control_net_path");
+    r.String("tensorTypeRules", "tensor_type_rules");
+    r.Embeddings("embeddings", "embeddings");
+
+    std::string pm;
+    if (r.ReadString("photoMakerPath", pm) && !pm.empty()) r.Removed("photoMakerPath", "PhotoMaker");
+
+    r.ThreadCount("nThreads", "n_threads");
+    r.String("wtype", "wtype");
+    r.String("rngType", "rng_type");
+    r.String("samplerRngType", "sampler_rng_type");
+    std::string prediction;
+    if (r.ReadString("prediction", prediction) && !prediction.empty()) {
+        if (prediction == "flux2_flow") {
+            b.Fail(SD_STATUS_UNSUPPORTED,
+                   "option 'prediction': 'flux2_flow' was removed upstream; use 'auto' (or omit it) "
+                   "so the model selects its own flow prediction");
+        } else {
+            b.Label("prediction");
+            b.SetString("prediction", prediction);
         }
     }
+    r.String("loraApplyMode", "lora_apply_mode");
+    r.Bool("enableMmap", "enable_mmap");
 
-    // vaeDecodeOnly / freeParamsImmediately were removed from the C API (the
-    // device residency manager now owns param lifetime). Still accepted from
-    // JS for back-compat; they are no-ops.
-    p.n_threads = GetInt(opts, "nThreads", p.n_threads);
-    p.wtype = GetEnum<sd_type_t>(opts, "wtype", p.wtype, str_to_sd_type);
-    p.rng_type = GetEnum<rng_type_t>(opts, "rngType", p.rng_type, str_to_rng_type);
-    p.sampler_rng_type = GetEnum<rng_type_t>(opts, "samplerRngType", p.sampler_rng_type, str_to_rng_type);
-    p.prediction = GetEnum<prediction_t>(opts, "prediction", p.prediction, str_to_prediction);
-    p.lora_apply_mode = GetEnum<lora_apply_mode_t>(opts, "loraApplyMode", p.lora_apply_mode, str_to_lora_apply_mode);
-    p.enable_mmap = GetBool(opts, "enableMmap", p.enable_mmap);
-
-    // Backend placement. The old keep*OnCpu / offloadParamsToCpu booleans map
-    // onto the new assignment strings the same way upstream's CLI compat
-    // aliases do (docs/backend.md): compat entries are prepended so explicit
-    // `backend` / `paramsBackend` assignments win.
+    // The deprecated keep*OnCpu / offloadParamsToCpu booleans map onto backend
+    // assignment strings the way upstream's CLI aliases do. Compat entries
+    // come first so explicit `backend` / `paramsBackend` assignments win.
     {
         std::string backend;
         if (GetBool(opts, "keepClipOnCpu", false)) backend += "te=cpu,";
         if (GetBool(opts, "keepVaeOnCpu", false)) backend += "vae=cpu,";
         if (GetBool(opts, "keepControlNetOnCpu", false)) backend += "controlnet=cpu,";
-        if (opts.Has("backend") && opts.Get("backend").IsString()) {
-            backend += opts.Get("backend").As<Napi::String>().Utf8Value();
-        } else if (!backend.empty()) {
-            backend.pop_back();  // trailing ','
-        }
-        if (!backend.empty()) p.backend = ss.add(backend);
+        std::string explicit_backend;
+        if (r.ReadString("backend", explicit_backend)) backend += explicit_backend;
+        while (!backend.empty() && backend.back() == ',') backend.pop_back();
+        if (!backend.empty()) b.SetString("backend", backend);
 
         std::string params_backend;
         if (GetBool(opts, "offloadParamsToCpu", false)) params_backend += "*=cpu,";
-        if (opts.Has("paramsBackend") && opts.Get("paramsBackend").IsString()) {
-            params_backend += opts.Get("paramsBackend").As<Napi::String>().Utf8Value();
-        } else if (!params_backend.empty()) {
-            params_backend.pop_back();
-        }
-        if (!params_backend.empty()) p.params_backend = ss.add(params_backend);
+        std::string explicit_params;
+        if (r.ReadString("paramsBackend", explicit_params)) params_backend += explicit_params;
+        while (!params_backend.empty() && params_backend.back() == ',') params_backend.pop_back();
+        if (!params_backend.empty()) b.SetString("params_backend", params_backend);
     }
 
-    p.split_mode = ss.add(opts, "splitMode");
-    p.max_vram = ss.add(opts, "maxVram");
-    p.auto_fit = GetBool(opts, "autoFit", p.auto_fit);
-    p.rpc_servers = ss.add(opts, "rpcServers");
-    p.tokenizer = ss.add(opts, "tokenizer");
-    p.eager_load = GetBool(opts, "eagerLoad", p.eager_load);
-    p.disable_prefetch = GetBool(opts, "disablePrefetch", p.disable_prefetch);
-    p.conditioning_cache_size = GetInt(opts, "conditioningCacheSize", p.conditioning_cache_size);
+    r.String("splitMode", "split_mode");
+    r.String("maxVram", "max_vram");
+    r.String("maxRam", "max_ram");
+    r.Bool("autoFit", "auto_fit");
+    r.String("rpcServers", "rpc_servers");
+    r.String("tokenizer", "tokenizer");
+    r.Bool("eagerLoad", "eager_load");
+    r.Bool("disablePrefetch", "disable_prefetch");
+    r.Int("conditioningCacheSize", "conditioning_cache_size");
 
-    p.flash_attn = GetBool(opts, "flashAttn", p.flash_attn);
-    p.sage_attn = GetBool(opts, "sageAttn", p.sage_attn);
-    p.diffusion_flash_attn = GetBool(opts, "diffusionFlashAttn", p.diffusion_flash_attn);
-    p.tae_preview_only = GetBool(opts, "taePreviewOnly", p.tae_preview_only);
-    p.diffusion_conv_direct = GetBool(opts, "diffusionConvDirect", p.diffusion_conv_direct);
-    p.vae_conv_direct = GetBool(opts, "vaeConvDirect", p.vae_conv_direct);
-    p.force_sdxl_vae_conv_scale = GetBool(opts, "forceSdxlVaeConvScale", p.force_sdxl_vae_conv_scale);
+    r.String("attnType", "attn_type");
+    r.Float("attnScale", "attn_scale");
+    r.String("linearType", "linear_type");
+    r.Float("linearScale", "linear_scale");
+    r.String("flashAttnMode", "flash_attn_mode");
+    r.String("convDirectMode", "conv_direct_mode");
+    r.Bool("batchedCfg", "batched_cfg");
+    r.Bool("disableSegmentedCompute", "disable_segmented_compute");
+    r.Bool("flashAttn", "flash_attn");
+    r.Bool("sageAttn", "sage_attn");
+    r.Bool("diffusionFlashAttn", "diffusion_flash_attn");
+    r.Bool("taePreviewOnly", "tae_preview_only");
+    r.Bool("diffusionConvDirect", "diffusion_conv_direct");
+    r.Bool("vaeConvDirect", "vae_conv_direct");
+    r.Bool("forceSdxlVaeConvScale", "force_sdxl_vae_conv_scale");
 
-    // The chroma_* / qwen_image_* ctx fields moved into the model_args
-    // key=value list. Old JS options are folded in; an explicit `modelArgs`
-    // string is appended last so it wins.
+    // The chroma_* / qwen_image_* booleans live in the model_args key=value
+    // list. An explicit `modelArgs` string comes last so it wins.
     {
         std::string model_args;
-        auto addArg = [&](const char* key, const std::string& value) {
+        auto add = [&](const std::string& entry) {
             if (!model_args.empty()) model_args += ",";
-            model_args += key;
-            model_args += "=";
-            model_args += value;
+            model_args += entry;
         };
-        if (opts.Has("chromaUseDitMask") && opts.Get("chromaUseDitMask").IsBoolean()) {
-            addArg("chroma_use_dit_mask", GetBool(opts, "chromaUseDitMask", true) ? "true" : "false");
-        }
-        if (opts.Has("chromaUseT5Mask") && opts.Get("chromaUseT5Mask").IsBoolean()) {
-            addArg("chroma_use_t5_mask", GetBool(opts, "chromaUseT5Mask", false) ? "true" : "false");
-        }
-        if (opts.Has("chromaT5MaskPad") && opts.Get("chromaT5MaskPad").IsNumber()) {
-            addArg("chroma_t5_mask_pad", std::to_string(GetInt(opts, "chromaT5MaskPad", 1)));
-        }
-        if (opts.Has("qwenImageZeroCondT") && opts.Get("qwenImageZeroCondT").IsBoolean()) {
-            addArg("qwen_image_zero_cond_t", GetBool(opts, "qwenImageZeroCondT", false) ? "true" : "false");
-        }
-        if (opts.Has("modelArgs") && opts.Get("modelArgs").IsString()) {
-            std::string extra = opts.Get("modelArgs").As<Napi::String>().Utf8Value();
-            if (!extra.empty()) {
-                if (!model_args.empty()) model_args += ",";
-                model_args += extra;
-            }
-        }
-        if (!model_args.empty()) p.model_args = ss.add(model_args);
+        bool flag;
+        double num;
+        if (r.ReadBool("chromaUseDitMask", flag)) add(std::string("chroma_use_dit_mask=") + (flag ? "true" : "false"));
+        if (r.ReadBool("chromaUseT5Mask", flag)) add(std::string("chroma_use_t5_mask=") + (flag ? "true" : "false"));
+        if (r.ReadNumber("chromaT5MaskPad", num)) add("chroma_t5_mask_pad=" + std::to_string(static_cast<int>(num)));
+        if (r.ReadBool("qwenImageZeroCondT", flag)) add(std::string("qwen_image_zero_cond_t=") + (flag ? "true" : "false"));
+        std::string extra;
+        if (r.ReadString("modelArgs", extra) && !extra.empty()) add(extra);
+        if (!model_args.empty()) b.SetString("model_args", model_args);
     }
 
-    return p;
+    // vaeDecodeOnly / freeParamsImmediately / circularX / circularY on the
+    // context options are accepted and ignored, as before.
+    return b;
 }
 
-sd_img_gen_params_t ToImgGenParams(const Napi::Object& opts, StringStore& ss, ArrayStore& as) {
-    sd_img_gen_params_t p;
-    sd_img_gen_params_init(&p);
+Native::OptBuilder BuildImageOptions(const Napi::Object& opts) {
+    Native::OptBuilder b(sd_img_gen_opt_create());
+    Reader r(opts, "", b);
 
-    ExtractLoras(opts, ss, as, &p.loras, &p.lora_count);
+    CommonGeneration(r);
+    r.Int("batchCount", "batch_count");
+    r.Float("controlStrength", "control_strength");
+    r.Image("maskImage", "mask_image");
+    r.Image("controlImage", "control_image");
+    r.String("controlType", "control_type");
+    r.Int("qwenImageLayers", "qwen_image_layers");
+    r.ImageList("refImages", "ref_images");
+    Hires(r);
 
-    p.prompt = ss.add(opts, "prompt");
-    p.negative_prompt = ss.add(opts, "negativePrompt");
-    p.clip_skip = GetInt(opts, "clipSkip", p.clip_skip);
-    p.width = GetInt(opts, "width", p.width);
-    p.height = GetInt(opts, "height", p.height);
-    p.strength = static_cast<float>(GetDouble(opts, "strength", p.strength));
-    p.seed = GetInt64(opts, "seed", p.seed);
-    p.batch_count = GetInt(opts, "batchCount", p.batch_count);
-    p.control_strength = static_cast<float>(GetDouble(opts, "controlStrength", p.control_strength));
-    // circular_x/y moved from ctx params to per-generation params upstream;
-    // the JS options keep living on the generate call's options object.
-    p.circular_x = GetBool(opts, "circularX", p.circular_x);
-    p.circular_y = GetBool(opts, "circularY", p.circular_y);
-
-    // auto_resize_ref_image / increase_ref_index were folded into the
-    // ref_image_args key=value list upstream. Old JS booleans are mapped; an
-    // explicit `refImageArgs` string is appended last so it wins.
-    {
-        std::string ref_args;
-        if (opts.Has("autoResizeRefImage") && opts.Get("autoResizeRefImage").IsBoolean() &&
-            !GetBool(opts, "autoResizeRefImage", true)) {
-            ref_args += "resize_before_vae=false";
-        }
-        if (GetBool(opts, "increaseRefIndex", false)) {
-            if (!ref_args.empty()) ref_args += ",";
-            ref_args += "ref_index_mode=increase";
-        }
-        if (opts.Has("refImageArgs") && opts.Get("refImageArgs").IsString()) {
-            std::string extra = opts.Get("refImageArgs").As<Napi::String>().Utf8Value();
-            if (!extra.empty()) {
-                if (!ref_args.empty()) ref_args += ",";
-                ref_args += extra;
-            }
-        }
-        if (!ref_args.empty()) p.ref_image_args = ss.add(ref_args);
+    // Reference-image overrides and PhotoMaker are DGL-only upstream. Default
+    // values (autoResizeRefImage: true, increaseRefIndex: false, an empty
+    // photoMaker object) stay accepted.
+    std::string ref_args;
+    if (r.ReadString("refImageArgs", ref_args) && !ref_args.empty())
+        r.Removed("refImageArgs", "custom reference-image handling");
+    bool flag;
+    if (r.ReadBool("autoResizeRefImage", flag) && !flag)
+        r.Removed("autoResizeRefImage", "custom reference-image handling");
+    if (r.ReadBool("increaseRefIndex", flag) && flag)
+        r.Removed("increaseRefIndex", "custom reference-image handling");
+    Napi::Object pm;
+    if (r.Child("photoMaker", pm)) {
+        Napi::Value ids = pm.Get("idImages");
+        Napi::Value embed = pm.Get("idEmbedPath");
+        if ((ids.IsArray() && ids.As<Napi::Array>().Length() > 0) ||
+            (embed.IsString() && !embed.As<Napi::String>().Utf8Value().empty()))
+            r.Removed("photoMaker", "PhotoMaker");
     }
-
-    // init_image
-    if (opts.Has("initImage") && opts.Get("initImage").IsObject()) {
-        p.init_image = ImageHelpers::ExtractImage(opts.Get("initImage").As<Napi::Object>(), as);
-    }
-    // mask_image
-    if (opts.Has("maskImage") && opts.Get("maskImage").IsObject()) {
-        p.mask_image = ImageHelpers::ExtractImage(opts.Get("maskImage").As<Napi::Object>(), as);
-    }
-    // control_image
-    if (opts.Has("controlImage") && opts.Get("controlImage").IsObject()) {
-        p.control_image = ImageHelpers::ExtractImage(opts.Get("controlImage").As<Napi::Object>(), as);
-    }
-    // ref_images
-    if (opts.Has("refImages") && opts.Get("refImages").IsArray()) {
-        Napi::Array arr = opts.Get("refImages").As<Napi::Array>();
-        uint32_t len = arr.Length();
-        if (len > 0) {
-            as.image_arrays.emplace_back();
-            auto& images = as.image_arrays.back();
-            images.resize(len);
-            for (uint32_t i = 0; i < len; i++) {
-                images[i] = ImageHelpers::ExtractImage(arr.Get(i).As<Napi::Object>(), as);
-            }
-            p.ref_images = images.data();
-            p.ref_images_count = static_cast<int>(len);
-        }
-    }
-
-    p.sample_params = ToSampleParams(opts, ss, as);
-    p.pm_params = ToPmParams(opts, ss, as);
-    p.vae_tiling_params = ToTilingParams(opts, ss);
-    p.cache = ToCacheParams(opts, ss);
-    p.hires = ToHiresParams(opts, ss);
-
-    return p;
+    return b;
 }
 
-sd_vid_gen_params_t ToVidGenParams(const Napi::Object& opts, StringStore& ss, ArrayStore& as) {
-    sd_vid_gen_params_t p;
-    sd_vid_gen_params_init(&p);
+Native::OptBuilder BuildVideoOptions(const Napi::Object& opts) {
+    Native::OptBuilder b(sd_vid_gen_opt_create());
+    Reader r(opts, "", b);
 
-    ExtractLoras(opts, ss, as, &p.loras, &p.lora_count);
+    CommonGeneration(r);
+    r.Image("endImage", "end_image");
+    r.FrameSequence("controlFrames", "control_frames");
+    r.Int("videoFrames", "video_frames");
+    r.Int("fps", "fps");
+    r.Float("moeBoundary", "moe_boundary");
+    r.Float("vaceStrength", "vace_strength");
 
-    p.prompt = ss.add(opts, "prompt");
-    p.negative_prompt = ss.add(opts, "negativePrompt");
-    p.clip_skip = GetInt(opts, "clipSkip", -1);
-    p.width = GetInt(opts, "width", p.width);
-    p.height = GetInt(opts, "height", p.height);
-    p.strength = static_cast<float>(GetDouble(opts, "strength", p.strength));
-    p.seed = GetInt64(opts, "seed", p.seed);
-    p.video_frames = GetInt(opts, "videoFrames", p.video_frames);
-    p.fps = GetInt(opts, "fps", p.fps);
-    p.moe_boundary = static_cast<float>(GetDouble(opts, "moeBoundary", p.moe_boundary));
-    p.vace_strength = static_cast<float>(GetDouble(opts, "vaceStrength", p.vace_strength));
-    p.circular_x = GetBool(opts, "circularX", p.circular_x);
-    p.circular_y = GetBool(opts, "circularY", p.circular_y);
-
-    // init_image
-    if (opts.Has("initImage") && opts.Get("initImage").IsObject()) {
-        p.init_image = ImageHelpers::ExtractImage(opts.Get("initImage").As<Napi::Object>(), as);
-    }
-    // end_image
-    if (opts.Has("endImage") && opts.Get("endImage").IsObject()) {
-        p.end_image = ImageHelpers::ExtractImage(opts.Get("endImage").As<Napi::Object>(), as);
-    }
-    // control_frames
-    if (opts.Has("controlFrames") && opts.Get("controlFrames").IsArray()) {
-        Napi::Array arr = opts.Get("controlFrames").As<Napi::Array>();
-        uint32_t len = arr.Length();
-        if (len > 0) {
-            as.image_arrays.emplace_back();
-            auto& images = as.image_arrays.back();
-            images.resize(len);
-            for (uint32_t i = 0; i < len; i++) {
-                images[i] = ImageHelpers::ExtractImage(arr.Get(i).As<Napi::Object>(), as);
-            }
-            p.control_frames = images.data();
-            p.control_frames_size = static_cast<int>(len);
+    // Only the high-noise step count is still a plain option; independent
+    // high-noise CFG / sampler / scheduler settings require DGL upstream.
+    Napi::Object hn;
+    if (r.Child("highNoiseSampleParams", hn)) {
+        Reader h(hn, "highNoiseSampleParams", b);
+        h.Int("sampleSteps", "high_noise_sample.steps");
+        Napi::Array keys = hn.GetPropertyNames();
+        for (uint32_t i = 0; i < keys.Length() && b.ok(); i++) {
+            std::string key = keys.Get(i).As<Napi::String>().Utf8Value();
+            if (key == "sampleSteps" || !h.Has(key.c_str())) continue;
+            h.Removed(key.c_str(), "independent high-noise sampling settings (other than sampleSteps)");
         }
     }
+    return b;
+}
 
-    p.sample_params = ToSampleParams(opts, ss, as);
-
-    // high noise sample params
-    if (opts.Has("highNoiseSampleParams") && opts.Get("highNoiseSampleParams").IsObject()) {
-        Napi::Object hOpts = Napi::Object::New(opts.Env());
-        hOpts.Set("sampleParams", opts.Get("highNoiseSampleParams"));
-        p.high_noise_sample_params = ToSampleParams(hOpts, ss, as);
+Native::OptBuilder BuildUpscalerOptions(const Napi::Object& opts) {
+    Native::OptBuilder b(sd_upscaler_opt_create());
+    Reader r(opts, "", b);
+    std::string path;
+    if (!r.ReadString("esrganPath", path) || path.empty()) {
+        if (b.ok()) b.Fail(SD_STATUS_INVALID_ARGUMENT, "option 'esrganPath' is required");
+        return b;
     }
-
-    p.vae_tiling_params = ToTilingParams(opts, ss);
-    p.cache = ToCacheParams(opts, ss);
-
-    return p;
+    b.SetString("model_path", path);
+    r.ThreadCount("nThreads", "n_threads");
+    r.String("linearType", "linear_type");
+    if (GetBool(opts, "offloadParamsToCpu", false)) b.SetString("params_backend", "*=cpu");
+    r.Bool("direct", "conv_direct");
+    // 0 previously meant "default"; upstream's default tile is now 128.
+    r.Int("tileSize", "tile_size", true);
+    return b;
 }
 
 }  // namespace ParamsConverter

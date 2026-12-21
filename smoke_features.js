@@ -54,12 +54,12 @@ async function main() {
     if (convOk !== false) throw new Error('components convert with bad input should resolve false');
     console.log('  ok');
 
-    console.log('\n=== AdetailerContext error plumbing (bad detector rejects) ===');
+    console.log('\n=== AdetailerContext rejects as unsupported (removed upstream) ===');
     let adErr = null;
     try {
         await sd.AdetailerContext.create({ detectorPath: '/nonexistent/detector.pt' });
     } catch (e) { adErr = e; }
-    if (!adErr) throw new Error('expected AdetailerContext.create to reject');
+    if (!adErr || adErr.code !== 'SD_STATUS_UNSUPPORTED') throw new Error('expected AdetailerContext.create to reject as unsupported');
     console.log(`  ok (${adErr.message})`);
 
     console.log('\n=== loading model ===');

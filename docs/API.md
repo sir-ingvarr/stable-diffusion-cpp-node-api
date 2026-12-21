@@ -7,6 +7,7 @@ All async functions return Promises. All heavy operations (model loading, genera
 ## Table of contents
 
 - [Cancellation](#cancellation)
+- [Errors](#errors)
 - [Classes](#classes)
   - [StableDiffusionContext](#stablediffusioncontext)
   - [UpscalerContext](#upscalercontext)
@@ -68,6 +69,32 @@ Calling `ctx.close()` implicitly aborts any in-flight work on that ctx — see [
 
 ---
 
+## Errors
+
+Native failures reject with an `Error` whose `code` names the upstream status and whose message includes upstream's diagnostic:
+
+| `code` | Typical cause |
+|---|---|
+| `SD_STATUS_LOAD_FAILED` | Missing or unreadable model / LoRA / ControlNet file |
+| `SD_STATUS_TYPE_MISMATCH` | An option has the wrong JS type (e.g. `nThreads: '4'`) |
+| `SD_STATUS_INVALID_ARGUMENT` / `SD_STATUS_OUT_OF_RANGE` | Unknown enum name or out-of-range value (e.g. `strength: 1.5`) |
+| `SD_STATUS_UNSUPPORTED` | A feature removed upstream (PhotoMaker, SLG, ADetailer, ...) or not supported by the loaded model |
+| `SD_STATUS_OUT_OF_MEMORY` | Allocation failure |
+| `SD_STATUS_GENERATION_FAILED` | Inference failed |
+| `SD_STATUS_CANCELLED` | Hard abort via `abort()` / `close()` (message `"Aborted"`) |
+
+```javascript
+try {
+    await sd.StableDiffusionContext.create({ modelPath: '/missing.safetensors' });
+} catch (err) {
+    if (err.code === 'SD_STATUS_LOAD_FAILED') console.error(err.message);
+}
+```
+
+Only options you pass are sent to the engine; omitted options use the library's (often model-dependent) defaults. Recognised options are type- and range-checked (`batchCount`, `width`, `height`, `sampleSteps`, `videoFrames` and `fps` must be at least 1; `eta` must not be negative). Property names the wrapper does not know are ignored, so a misspelled option is not reported.
+
+---
+
 ## Classes
 
 ### StableDiffusionContext
@@ -100,7 +127,7 @@ const ctx = await sd.StableDiffusionContext.create({
 
 #### `ctx.generateImage(options)`
 
-Generate one or more images. Supports txt2img, img2img, inpainting, ControlNet, LoRA, and PhotoMaker.
+Generate one or more images. Supports txt2img, img2img, inpainting, ControlNet, LoRA and hires fix.
 
 ```javascript
 const images = await ctx.generateImage({
@@ -244,18 +271,18 @@ const upscaler = await sd.UpscalerContext.create({
 Upscale an image on a background thread.
 
 ```javascript
-const result = await upscaler.upscale(inputImage, 4);
-console.log(result.width);  // inputImage.width * 4
+const result = await upscaler.upscale(inputImage);
+console.log(result.width);  // inputImage.width * upscaler.getUpscaleFactor()
 
 // With abort signal
 const ctrl = new AbortController();
-const result = await upscaler.upscale(inputImage, 4, { signal: ctrl.signal });
+const result = await upscaler.upscale(inputImage, undefined, { signal: ctrl.signal });
 ```
 
 **Parameters:**
 - `image` — [`SdImage`](#sdimage) to upscale
-- `upscaleFactor` *(optional, default: 4)* — integer scale factor
-- `options` *(optional)* — object with `signal?: AbortSignal`. See [Cancellation](#cancellation).
+- `upscaleFactor` *(optional, ignored)* — kept for compatibility; the output scale is always the model's native scale (`getUpscaleFactor()`)
+- `options` *(optional)* — object with `signal?: AbortSignal` (see [Cancellation](#cancellation)) and `repeats?: number` (run the model 1-16 times in a row; default 1).
 
 **Returns:** `Promise<SdImage>`
 
@@ -377,7 +404,7 @@ Set or clear the global log callback. The library uses a single global callback 
 ```javascript
 // Set
 sd.setLogCallback(({ level, text }) => {
-    const labels = ['DEBUG', 'INFO', 'WARN', 'ERROR'];
+    const labels = ['DEBUG', 'VERBOSE', 'INFO', 'WARN', 'ERROR'];
     console.log(`[${labels[level]}] ${text.trimEnd()}`);
 });
 
@@ -388,22 +415,24 @@ sd.setLogCallback(null);
 **Parameters:**
 - `callback` — `((data: { level: number, text: string }) => void) | null`
 
-Log levels: 0 = DEBUG, 1 = INFO, 2 = WARN, 3 = ERROR.
+Log levels: 0 = DEBUG, 1 = VERBOSE, 2 = INFO, 3 = WARN, 4 = ERROR.
 
 ---
 
 ### `setProgressCallback(callback)`
 
-Set or clear the global progress callback. Called during sampling steps — and, since the 2026-10 upstream bump, also during lazy tensor loading and other long phases (with their own `steps` totals). To track only sampling, filter on `steps` matching your `sampleSteps`, or use `setPreviewCallback` for step-accurate UI.
+Set or clear the global progress callback. A registered callback does not keep the Node.js process alive by itself. Each event names its engine `stage`: `"sampling"` (one event at the start of each pass with `step: 0`, then one per completed step), `"loading"` (tensors loaded), `"tiling"` (VAE / upscaler tiles), and others. Events with an unknown total are not delivered. To track only sampling, filter on `stage === 'sampling'`.
 
 ```javascript
-sd.setProgressCallback(({ step, steps, time }) => {
-    console.log(`Step ${step}/${steps} — ${time.toFixed(1)}s`);
+sd.setProgressCallback(({ stage, step, steps, time }) => {
+    if (stage === 'sampling') console.log(`Step ${step}/${steps} — ${time.toFixed(2)}s`);
 });
 ```
 
 **Parameters:**
-- `callback` — `((data: { step: number, steps: number, time: number }) => void) | null`
+- `callback` — `((data: { step: number, steps: number, time: number, stage: string, detail?: string, unit?: string }) => void) | null`
+  - `time` — last step duration while sampling, elapsed seconds while loading, otherwise 0
+  - `unit` — what `step`/`steps` count, e.g. `"steps"`, `"tensors"`, `"tiles"`
 
 ---
 
@@ -519,15 +548,20 @@ All path fields are optional. At minimum, provide either `modelPath` (for single
 | `llmVisionPath` | `string` | — | LLM vision encoder |
 | `diffusionModelPath` | `string` | — | Path to standalone diffusion-only model (loads with prefix filter — use `modelPath` for single-file models) |
 | `highNoiseDiffusionModelPath` | `string` | — | High-noise diffusion model (for Wan MoE) |
+| `uncondDiffusionModelPath` | `string` | — | Separate diffusion model for the unconditional pass |
+| `audioEncoderPath` | `string` | — | Audio encoder (audio-conditioned video models) |
+| `audioVaePath` | `string` | — | Audio VAE (models that generate a soundtrack) |
+| `embeddingsConnectorsPath` | `string` | — | Embeddings connector weights |
 | `vaePath` | `string` | — | Separate VAE model |
+| `vaeFormat` | `string` | `'auto'` | VAE layout override: `'auto'`, `'flux'`, `'sd3'`, `'flux2'`, `'wan'` |
 | `taesdPath` | `string` | — | Tiny AutoEncoder for previews |
 | `controlNetPath` | `string` | — | ControlNet model |
-| `photoMakerPath` | `string` | — | PhotoMaker model |
+| `photoMakerPath` | `string` | — | **Removed upstream** (moved to DGL); a non-empty value rejects with `SD_STATUS_UNSUPPORTED` |
 | `tensorTypeRules` | `string` | — | Custom tensor type override rules |
 | `embeddings` | [`EmbeddingDefinition[]`](#embeddingdefinition) | — | Textual inversion embeddings |
 | `vaeDecodeOnly` | `boolean` | — | **Deprecated, no-op** since the 2026-10 upstream bump — the device residency manager loads components on demand. Accepted for back-compat. |
 | `freeParamsImmediately` | `boolean` | — | **Deprecated, no-op** since the 2026-10 upstream bump — weight residency is managed automatically (see `maxVram`, `paramsBackend`). Accepted for back-compat. |
-| `nThreads` | `number` | CPU cores | Number of CPU threads |
+| `nThreads` | `number` | CPU cores | Number of CPU threads. `0` or a negative value means automatic. |
 | `wtype` | [`SdType`](#sdtype) | `'count'` (auto) | Weight quantization type override |
 | `rngType` | [`RngType`](#rngtype) | `'cuda'` | Random number generator type |
 | `samplerRngType` | [`RngType`](#rngtype) | auto | Sampler RNG type |
@@ -542,6 +576,7 @@ All path fields are optional. At minimum, provide either `modelPath` (for single
 | `paramsBackend` | `string` | auto | Weight placement assignments, e.g. `"*=cpu"` or `"te=disk"`. Nonempty disables `autoFit`. |
 | `splitMode` | `string` | `"layer"` | Multi-device weight distribution: `"layer"`, `"row"`, or per-module (`"diffusion=row"`) |
 | `maxVram` | `string` | live free VRAM | Per-device GiB budget for managed weights and runner buffers |
+| `maxRam` | `string` | — | GiB budget for system RAM (same syntax as `maxVram`) |
 | `autoFit` | `boolean` | `true` | Automatic compute placement |
 | `rpcServers` | `string` | — | Comma-separated ggml RPC server addresses |
 | `tokenizer` | `string` | — | tokenizer.json path or per-encoder assignments (required for PiD / Lens) |
@@ -550,6 +585,14 @@ All path fields are optional. At minimum, provide either `modelPath` (for single
 | `conditioningCacheSize` | `number` | `4` | Max cached conditioning entries per context; `0` disables |
 | `sageAttn` | `boolean` | `false` | SageAttention (quantized attention) |
 | `flashAttn` | `boolean` | `false` | Enable flash attention |
+| `attnType` | `string` | `'auto'` | Attention implementation: `'auto'`, `'flash'`, `'sage'`, `'sage1'`, `'sage2'`, `'sage2++'`, `'sage3'`, `'int8'`, `'sol'`, `'spark'`, `'off'`, or per-module (`"auto,diffusion=sol"`). Sage / int8 / sol / spark are diffusion-only. Supersedes `flashAttn` / `sageAttn`. |
+| `attnScale` | `number` | — | Scale for quantized attention (upstream `docs/guides/sage_attention.md`) |
+| `linearType` | `string` | `'auto'` | Linear-layer execution: `'auto'`, `'i8'`, `'raw'`, or per-module (`"dit=i8,te=raw"`) |
+| `linearScale` | `number` | — | Scale for INT8 linear layers (upstream `docs/guides/int8_convrot.md`) |
+| `flashAttnMode` | `string` | — | Flash attention `on` / `off` / `auto`, optionally per module |
+| `convDirectMode` | `string` | — | Direct convolution mode, optionally per module |
+| `batchedCfg` | `boolean` | `false` | Evaluate the conditional and unconditional passes as one batch |
+| `disableSegmentedCompute` | `boolean` | `false` | Disable segmented compute of large models |
 | `diffusionFlashAttn` | `boolean` | `false` | Enable flash attention for diffusion model |
 | `taePreviewOnly` | `boolean` | `false` | Only load TAE for previews |
 | `diffusionConvDirect` | `boolean` | `false` | Use direct convolution in diffusion model |
@@ -588,7 +631,9 @@ Options for `ctx.generateImage()`.
 | `batchCount` | `number` | `1` | Number of images to generate |
 | `controlImage` | [`SdImage`](#sdimage) | — | ControlNet conditioning image |
 | `controlStrength` | `number` | `0.9` | ControlNet influence strength |
-| `photoMaker` | [`PhotoMakerParams`](#photomakerparams) | — | PhotoMaker options |
+| `controlType` | `string` | — | Control mode for union ControlNets (`'canny'`, `'depth'`, `'pose'`, `'scribble'`, `'segment'`, `'repaint'`, ...) |
+| `qwenImageLayers` | `number` | — | Layer count for layered Qwen-Image generation |
+| `photoMaker` | [`PhotoMakerParams`](#photomakerparams) | — | **Removed upstream**; supplying `idImages` / `idEmbedPath` rejects |
 | `vaeTiling` | [`TilingParams`](#tilingparams) | disabled | VAE tiling for large images |
 | `cache` | [`CacheParams`](#cacheparams) | disabled | Step caching for faster generation |
 | `hires` | [`HiresParams`](#hiresparams) | disabled | Two-pass "Hires. fix" upscale-and-denoise |
@@ -636,9 +681,10 @@ Controls the sampling/denoising process.
 | `sampleMethod` | [`SampleMethod`](#samplemethod) | auto | Sampling algorithm |
 | `sampleSteps` | `number` | `20` | Number of denoising steps |
 | `eta` | `number` | `0` | Stochasticity (for DDIM-like samplers) |
-| `shiftedTimestep` | `number` | `0` | Shifted timestep |
+| `shiftedTimestep` | `number` | `0` | **Removed upstream** (moved to DGL); non-zero rejects with `SD_STATUS_UNSUPPORTED` |
 | `flowShift` | `number` | auto | Flow shift parameter |
 | `customSigmas` | `number[]` | — | Custom sigma schedule (overrides steps/scheduler) |
+| `extraArgs` | `string` | — | Sampler-specific extra arguments as a key=value list |
 
 ---
 
@@ -651,7 +697,7 @@ Classifier-free guidance settings.
 | `txtCfg` | `number` | `7.0` | Text guidance scale (CFG) |
 | `imgCfg` | `number` | same as txtCfg | Image guidance scale (for img2img edit models) |
 | `distilledGuidance` | `number` | `3.5` | Distilled guidance (for FLUX) |
-| `slg` | [`SlgParams`](#slgparams) | — | Skip-layer guidance |
+| `slg` | [`SlgParams`](#slgparams) | — | **Removed upstream** (moved to DGL); an active `scale` / `layers` rejects |
 
 #### SlgParams
 
@@ -712,6 +758,7 @@ Two-pass "Hires. fix" — generate at a smaller resolution, then upscale and run
 | `steps` | `number` | `0` | Pass-2 sample steps (0 = derive from `denoisingStrength`) |
 | `denoisingStrength` | `number` | `0.5` | Pass-2 strength (img2img-style) |
 | `upscaleTileSize` | `number` | `0` | Tile size for the upscaler (0 = no tiling) |
+| `customSigmas` | `number[]` | — | Complete sigma schedule for the refinement pass (overrides `steps` / `denoisingStrength`) |
 
 ---
 
@@ -732,7 +779,11 @@ VAE tiling for generating images larger than VRAM allows.
 
 ### PhotoMakerParams
 
-PhotoMaker identity-preserving generation.
+> **Removed upstream.** stable-diffusion.cpp master-1278 moved PhotoMaker to
+> explicit DGL workflows; supplying `idImages` or `idEmbedPath` rejects the
+> generation with code `SD_STATUS_UNSUPPORTED`.
+
+PhotoMaker identity-preserving generation (previous versions).
 
 | Property | Type | Default | Description |
 |---|---|---|---|
@@ -782,7 +833,8 @@ Options for `UpscalerContext.create()`.
 | `esrganPath` | `string` | *required* | Path to ESRGAN model |
 | `offloadParamsToCpu` | `boolean` | `false` | Offload parameters to CPU |
 | `direct` | `boolean` | `false` | Use direct convolution |
-| `nThreads` | `number` | CPU cores | Number of threads |
+| `nThreads` | `number` | CPU cores | Number of threads. `0` or a negative value means automatic. |
+| `linearType` | `string` | `'auto'` | Linear-layer execution: `'auto'`, `'i8'`, `'raw'` |
 | `tileSize` | `number` | `0` (auto) | Tile size for tiled upscaling |
 | `signal` | `AbortSignal` | — | Soft-cancel the load; see [Cancellation](#cancellation) |
 
@@ -939,7 +991,9 @@ Random number generator backend.
 
 Noise prediction type (auto-detected from model in most cases).
 
-`'eps'`, `'v'`, `'edm_v'`, `'flow'`, `'flux_flow'`, `'flux2_flow'`
+`'auto'`, `'eps'`, `'v'`, `'edm_v'`, `'flow'`, `'flux_flow'`, `'sefi_flow'`, `'minit2i_flow'`,
+`'sensenova_u1_flow'`, `'flux3_flow'`, `'h3_av_flow'`, `'ming_image_flow'`. (`'flux2_flow'` was
+removed upstream and is rejected; omit the option to let the model choose.)
 
 ### PreviewMode
 
