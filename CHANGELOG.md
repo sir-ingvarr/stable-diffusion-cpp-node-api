@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Changelog entries start at the 2026-10-09 upstream bump; earlier history lives
 in the git log.
 
-## [0.16.0] - 2026-12-21
+## [0.16.1] - 2026-12-21
 
 ### Added
 
