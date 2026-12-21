@@ -261,31 +261,49 @@ jobs:
       - name: Extract release notes from CHANGELOG.md
         run: node scripts/extract-changelog.js "$PACKAGE_VERSION" > release_notes.md
 
-      # Skip versions that are already on the registry so a re-run of a
-      # partially failed release resumes where it stopped instead of dying
-      # on the first "cannot publish over previously published version".
-      - name: Publish platform packages
+      # Resumable publish. `npm view` only sees a version once the registry
+      # has finished processing it: for a short while after an upload the
+      # version is "staged" — invisible to `npm view`, yet a second upload is
+      # refused with E409. So "not visible" does not mean "not uploaded":
+      # skip what is visible, and when an upload is refused as already
+      # staged/published, wait for it to appear instead of failing.
+      - name: Publish platform packages and the meta package
         shell: bash
         run: |
           set -euo pipefail
-          for triple in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
-            if npm view "@stable-diffusion-cpp-node-api/${triple}@${PACKAGE_VERSION}" version >/dev/null 2>&1; then
-              echo "@stable-diffusion-cpp-node-api/${triple}@${PACKAGE_VERSION} already published — skipping"
-              continue
+          visible() { npm view "$1@${PACKAGE_VERSION}" version >/dev/null 2>&1; }
+          publish_once() {
+            local name="$1" dir="$2" log
+            if visible "$name"; then
+              echo "${name}@${PACKAGE_VERSION} already published — skipping"
+              return 0
             fi
-            echo "Publishing platform package ${triple}"
-            ( cd "npm/${triple}" && npm publish --access public --provenance )
+            echo "Publishing ${name}"
+            log=$(mktemp)
+            if ( cd "$dir" && npm publish --access public --provenance ) 2>&1 | tee "$log"; then
+              return 0
+            fi
+            if ! grep -qiE 'previously (staged|published)|cannot publish over' "$log"; then
+              return 1
+            fi
+            echo "${name}@${PACKAGE_VERSION} was already uploaded — waiting for the registry to list it"
+            for _ in $(seq 1 40); do
+              if visible "$name"; then
+                echo "${name}@${PACKAGE_VERSION} is now listed"
+                return 0
+              fi
+              sleep 15
+            done
+            echo "::error::${name}@${PACKAGE_VERSION} is uploaded but still not listed after 10 minutes"
+            return 1
+          }
+          # linux-arm64 first: it is the newest package and the one whose
+          # registry permissions have failed before. If it is refused, the
+          # job stops before anything else is published.
+          for triple in linux-arm64 darwin-arm64 darwin-x64 linux-x64 win32-x64; do
+            publish_once "@stable-diffusion-cpp-node-api/${triple}" "npm/${triple}"
           done
-
-      - name: Publish meta package
-        shell: bash
-        run: |
-          set -euo pipefail
-          if npm view "stable-diffusion-cpp-node-api@${PACKAGE_VERSION}" version >/dev/null 2>&1; then
-            echo "stable-diffusion-cpp-node-api@${PACKAGE_VERSION} already published — skipping"
-          else
-            npm publish --access public --provenance
-          fi
+          publish_once "stable-diffusion-cpp-node-api" "."
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v3
