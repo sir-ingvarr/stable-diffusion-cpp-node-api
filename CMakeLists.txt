@@ -143,6 +143,12 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 target_compile_definitions(${PROJECT_NAME} PRIVATE
     $<TARGET_PROPERTY:stable-diffusion,COMPILE_DEFINITIONS>
 )
+if(WIN32)
+    # addon.cpp includes <windows.h>, whose min/max macros break
+    # std::numeric_limits<T>::max() and std::min/std::max in our headers and
+    # in the upstream internal headers.
+    target_compile_definitions(${PROJECT_NAME} PRIVATE NOMINMAX)
+endif()
 if(MSVC)
     # Upstream applies these directory-wide to its own sources; the internal
     # headers above need them too (UTF-8 source text, large objects, codecvt).

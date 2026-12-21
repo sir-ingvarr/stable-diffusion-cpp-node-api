@@ -37,7 +37,7 @@ inline bool ReadImage(const Napi::Value& value, const std::string& what, ImageVi
         Napi::Value v = obj.Get(key);
         if (!v.IsNumber()) return false;
         double d = v.As<Napi::Number>().DoubleValue();
-        if (!(d >= 1 && d <= std::numeric_limits<int32_t>::max()) || d != static_cast<double>(static_cast<int64_t>(d)))
+        if (!(d >= 1 && d <= (std::numeric_limits<int32_t>::max)()) || d != static_cast<double>(static_cast<int64_t>(d)))
             return false;
         dst = static_cast<int64_t>(d);
         return true;
@@ -58,8 +58,8 @@ inline bool ReadImage(const Napi::Value& value, const std::string& what, ImageVi
     // Each factor is < 2^31, so width*height fits in 62 bits; check the final
     // multiply against SIZE_MAX explicitly.
     const uint64_t wh = static_cast<uint64_t>(out.width) * static_cast<uint64_t>(out.height);
-    if (wh > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(out.channel) ||
-        wh * static_cast<uint64_t>(out.channel) > std::numeric_limits<size_t>::max()) {
+    if (wh > (std::numeric_limits<uint64_t>::max)() / static_cast<uint64_t>(out.channel) ||
+        wh * static_cast<uint64_t>(out.channel) > (std::numeric_limits<size_t>::max)()) {
         error = what + ": image dimensions overflow";
         return false;
     }
