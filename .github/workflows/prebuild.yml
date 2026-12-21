@@ -74,12 +74,19 @@ jobs:
       # submodule's .cpp/.hpp files to CRLF on checkout — patches then fail to
       # apply because the context lines don't match. Force LF everywhere
       # before any checkout happens.
-      - name: Disable CRLF conversion (Windows)
+      #
+      # Long paths: upstream's recursive submodules include NVIDIA cutlass
+      # (only compiled for CUDA builds, but still checked out), which has
+      # file names that push the full path past MAX_PATH under
+      # D:\a\<repo>\<repo>\deps\stable-diffusion.cpp\thirdparty\cutlass.
+      # Without core.longpaths the checkout fails with "Filename too long".
+      - name: Configure git line endings and long paths (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           git config --global core.autocrlf false
           git config --global core.eol lf
+          git config --global core.longpaths true
 
       - uses: actions/checkout@v6
         with:
