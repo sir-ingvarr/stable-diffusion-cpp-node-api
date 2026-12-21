@@ -132,6 +132,26 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/src/cpp
 )
 
+# Two features have no public C API equivalent and use upstream's internal
+# headers: model-file metadata (extractMetaData) and the model-dependent
+# sampler/scheduler defaults (src/cpp/internal). They need the library's own
+# private include directories (src/, src/core/, generated headers) and
+# compile definitions, appended after ours so our headers win.
+target_include_directories(${PROJECT_NAME} PRIVATE
+    $<TARGET_PROPERTY:stable-diffusion,INCLUDE_DIRECTORIES>
+)
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    $<TARGET_PROPERTY:stable-diffusion,COMPILE_DEFINITIONS>
+)
+if(MSVC)
+    # Upstream applies these directory-wide to its own sources; the internal
+    # headers above need them too (UTF-8 source text, large objects, codecvt).
+    target_compile_options(${PROJECT_NAME} PRIVATE /utf-8 /bigobj)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE
+        _CRT_SECURE_NO_WARNINGS
+        _SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING)
+endif()
+
 target_link_libraries(${PROJECT_NAME} PRIVATE
     stable-diffusion
     ${CMAKE_JS_LIB}

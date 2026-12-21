@@ -6,8 +6,11 @@
 #include <utility>
 #include <vector>
 
-#include "src/model.h"
-#include "src/model_loader.h"  // ModelLoader (split out of model.h upstream)
+// Model-file inspection has no public C API equivalent; these are upstream's
+// internal headers (stable-diffusion.cpp/src on the include path).
+#include "model.h"
+#include "model_definition.h"
+#include "model_loader.h"
 
 class ExtractMetadataWorker : public Napi::AsyncWorker {
   public:
@@ -170,8 +173,11 @@ class ExtractMetadataWorker : public Napi::AsyncWorker {
             case VERSION_FLUX2_KLEIN: return "flux2_klein";
             case VERSION_Z_IMAGE: return "z_image";
             case VERSION_OVIS_IMAGE: return "ovis_image";
-            default: return "unknown";
+            default: break;
         }
+        // Families added after this table: upstream's own model id.
+        const ModelDefinition* def = find_model_definition(v);
+        return def && def->id ? def->id : "unknown";
     }
 
     static const char* versionLabel(SDVersion v) {
@@ -205,8 +211,10 @@ class ExtractMetadataWorker : public Napi::AsyncWorker {
             case VERSION_FLUX2_KLEIN: return "Flux.2 klein";
             case VERSION_Z_IMAGE: return "Z-Image";
             case VERSION_OVIS_IMAGE: return "Ovis Image";
-            default: return "Unknown";
+            default: break;
         }
+        const ModelDefinition* def = find_model_definition(v);
+        return def && def->name ? def->name : "Unknown";
     }
 
     static Napi::Object buildTypeMap(Napi::Env env,

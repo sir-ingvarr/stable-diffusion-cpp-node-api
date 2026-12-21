@@ -16,7 +16,7 @@ Native Node.js bindings for [stable-diffusion.cpp](https://github.com/leejet/sta
 
 ## Features
 
-- **Image generation** — txt2img, img2img, inpainting, ControlNet, PhotoMaker, LoRA
+- **Image generation** — txt2img, img2img, inpainting, ControlNet, LoRA, hires fix
 - **Video generation** — Wan2.1/2.2 text-to-video and image-to-video
 - **Upscaling** — ESRGAN-based super resolution
 - **Model conversion** — safetensors/ckpt to GGUF quantized formats
@@ -183,7 +183,9 @@ Anything stable-diffusion.cpp supports:
 - FLUX.1 (dev, schnell)
 - Wan2.1, Wan2.2 (video)
 - Chroma, Qwen-Image
-- LoRA, ControlNet, PhotoMaker
+- Newer upstream families (FLUX.2 / FLUX.3 Klein, Anima, Ideogram 4 and others) —
+  model, sampler and scheduler names pass straight through to the engine
+- LoRA, ControlNet
 - GGUF quantized models (Q4_0, Q5_0, Q8_0, F16, etc.)
 
 ## Image data format

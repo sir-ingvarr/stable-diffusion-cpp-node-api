@@ -115,8 +115,13 @@ describeModel('StableDiffusionContext functional', () => {
     describe('generateImage', () => {
         it('produces an image with progress and preview pass info', async () => {
             let progressEvents = 0;
+            let sawSampling = false;
             let preview = null;
-            sd.setProgressCallback(() => { progressEvents++; });
+            sd.setProgressCallback((p) => {
+                progressEvents++;
+                assert.equal(typeof p.stage, 'string');
+                if (p.stage === 'sampling') sawSampling = true;
+            });
             sd.setPreviewCallback((data) => {
                 preview = { samplePass: data.samplePass, totalSteps: data.totalSteps };
             }, { mode: 'proj', interval: 2 });
@@ -131,6 +136,7 @@ describeModel('StableDiffusionContext functional', () => {
             assert.equal(images.length, 1);
             assertLooksGenerated(images[0], 256, 256, 'txt2img');
             assert.ok(progressEvents > 0, 'no progress events seen');
+            assert.ok(sawSampling, 'no sampling-stage progress events seen');
             assert.ok(preview, 'no preview events seen');
             assert.ok(preview.samplePass >= 1);
             assert.equal(preview.totalSteps, GEN_DEFAULTS.sampleParams.sampleSteps);
@@ -178,6 +184,82 @@ describeModel('StableDiffusionContext functional', () => {
             assertLooksGenerated(img, 256, 256, 'vae-tiling');
         });
 
+        it('rejects options whose features moved to DGL upstream', async () => {
+            const cases = [
+                { sampleParams: { ...GEN_DEFAULTS.sampleParams, guidance: { txtCfg: 7, slg: { scale: 2.5, layers: [7, 8, 9] } } } },
+                { sampleParams: { ...GEN_DEFAULTS.sampleParams, shiftedTimestep: 400 } },
+                { refImageArgs: 'ref_index_mode=increase' },
+                { photoMaker: { idEmbedPath: '/x/id.bin' } },
+            ];
+            for (const extra of cases) {
+                await assert.rejects(
+                    ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'x', ...extra }),
+                    (err) => err.code === 'SD_STATUS_UNSUPPORTED' && /no longer supported/.test(err.message),
+                    JSON.stringify(extra));
+            }
+        });
+
+        it('accepts no-op defaults of removed features', async () => {
+            const images = await ctx.generateImage({
+                ...GEN_DEFAULTS,
+                prompt: 'a quiet street',
+                sampleParams: { ...GEN_DEFAULTS.sampleParams, shiftedTimestep: 0,
+                    guidance: { txtCfg: 7, slg: { scale: 0 } } },
+                autoResizeRefImage: true,
+                increaseRefIndex: false,
+            });
+            assertLooksGenerated(images[0], 256, 256, 'no-op removed options');
+        });
+
+        it('rejects an out-of-range value with the upstream diagnostic', async () => {
+            await assert.rejects(
+                ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'x', strength: 1.5 }),
+                (err) => typeof err.code === 'string' && /strength/.test(err.message));
+        });
+
+        it('a non-square size keeps width and height the right way round', async () => {
+            const [img] = await ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'a lighthouse', width: 320, height: 192 });
+            assertLooksGenerated(img, 320, 192, 'non-square');
+        });
+
+        it('rejects a malformed init image before any native work', async () => {
+            await assert.rejects(
+                ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'x',
+                    initImage: { width: 256, height: 256, channel: 3, data: Buffer.alloc(100) } }),
+                /initImage: data has 100 bytes/);
+        });
+
+        it('an unknown sampler name is rejected, "auto" is accepted', async () => {
+            await assert.rejects(
+                ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'x',
+                    sampleParams: { ...GEN_DEFAULTS.sampleParams, sampleMethod: 'nope' } }),
+                /sample\.method/);
+            const [img] = await ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'a kite',
+                sampleParams: { ...GEN_DEFAULTS.sampleParams, sampleMethod: 'auto', scheduler: 'auto' } });
+            assertLooksGenerated(img, 256, 256, 'auto sampler');
+        });
+
+        it('every cache key is accepted in every cache mode', async () => {
+            // Guards the scm_policy_dynamic workaround (docs/UPSTREAM_BUGS.md #5)
+            // and the cachedit -> cache_dit rename.
+            const cache = {
+                reuseThreshold: 1, startPercent: 0.15, endPercent: 0.95, errorDecayRate: 1,
+                useRelativeThreshold: true, resetErrorOnCompute: true, fnComputeBlocks: 8,
+                bnComputeBlocks: 0, residualDiffThreshold: 0.08, maxWarmupSteps: 8,
+                maxCachedSteps: -1, maxContinuousCachedSteps: -1, taylorseerNDerivatives: 1,
+                taylorseerSkipInterval: 1, scmMask: '', scmPolicyDynamic: true, spectrumW: 0.4,
+                spectrumM: 3, spectrumLam: 1, spectrumWindowSize: 2, spectrumFlexWindow: 0.5,
+                spectrumWarmupSteps: 4, spectrumStopPercent: 0.9,
+            };
+            for (const mode of ['disabled', 'easycache', 'ucache', 'dbcache', 'taylorseer', 'cache_dit', 'cachedit', 'spectrum']) {
+                const [img] = await ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'a bowl', cache: { ...cache, mode } });
+                assertImage(img, 256, 256);
+            }
+            await assert.rejects(
+                ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'x', cache: { mode: 'ucache', scmPolicyDynamic: false } }),
+                (err) => err.code === 'SD_STATUS_UNSUPPORTED');
+        });
+
         it('concurrent calls serialize on the per-ctx queue and both resolve', async () => {
             const [a, b] = await Promise.all([
                 ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'alpha' }),
@@ -219,7 +301,7 @@ describeModel('StableDiffusionContext functional', () => {
                 prompt: 'a blue bird',
             });
             setTimeout(() => ctx.abort(), 500);
-            await assert.rejects(pending, /Aborted/);
+            await assert.rejects(pending, (err) => /Aborted/.test(err.message) && err.code === 'SD_STATUS_CANCELLED');
 
             const images = await ctx.generateImage({ ...GEN_DEFAULTS, prompt: 'ok again' });
             assertLooksGenerated(images[0], 256, 256, 'post-abort');
@@ -287,5 +369,44 @@ describeUpscaler('UpscalerContext functional', () => {
         const factor = upscaler.getUpscaleFactor();
         const out = await upscaler.upscale({ width: w, height: h, channel: 3, data }, factor);
         assertLooksGenerated(out, w * factor, h * factor, 'upscale');
+    });
+
+    it('keeps orientation on a non-square image and honours repeats', async () => {
+        // Left half dark, right half bright.
+        const w = 24, h = 10;
+        const data = Buffer.alloc(w * h * 3, 20);
+        for (let y = 0; y < h; y++) data.fill(230, (y * w + w / 2) * 3, (y * w + w) * 3);
+        const image = { width: w, height: h, channel: 3, data };
+        const factor = upscaler.getUpscaleFactor();
+
+        const once = await upscaler.upscale(image);
+        assert.equal(once.width, w * factor);
+        assert.equal(once.height, h * factor);
+        const px = (img, x, y) => img.data[(y * img.width + x) * 3];
+        assert.ok(px(once, 4, once.height - 4) < 100, 'left edge stays dark');
+        assert.ok(px(once, once.width - 4, 4) > 150, 'right edge stays bright');
+
+        const twice = await upscaler.upscale(image, undefined, { repeats: 2 });
+        assert.equal(twice.width, w * factor * factor);
+        assert.equal(twice.height, h * factor * factor);
+
+        await assert.rejects(upscaler.upscale(image, undefined, { repeats: 99 }),
+            (err) => typeof err.code === 'string' && /repeats/.test(err.message));
+    });
+
+    it('abort() stops an upscale and the context stays usable', async () => {
+        // Large enough to span many tiles so the abort lands mid-run.
+        const w = 512, h = 512;
+        const data = Buffer.alloc(w * h * 3);
+        for (let i = 0; i < data.length; i++) data[i] = (i * 7) % 251;
+        const pending = upscaler.upscale({ width: w, height: h, channel: 3, data });
+        setTimeout(() => upscaler.abort(), 200);
+        await assert.rejects(pending, (err) => /Aborted/.test(err.message));
+
+        const small = { width: 32, height: 32, channel: 3, data: Buffer.alloc(32 * 32 * 3, 90) };
+        for (let i = 0; i < small.data.length; i += 3) small.data[i] = (i / 3) % 256;
+        const factor = upscaler.getUpscaleFactor();
+        const out = await upscaler.upscale(small);
+        assert.equal(out.width, 32 * factor);
     });
 });

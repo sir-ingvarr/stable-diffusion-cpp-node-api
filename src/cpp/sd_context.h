@@ -3,12 +3,43 @@
 #include <napi.h>
 #include <stable-diffusion.h>
 
+#include <atomic>
 #include <memory>
+#include <string>
 
 #include "abort_helper.h"
+#include "callbacks/progress.h"
+#include "helpers/native.h"
 
-using SdCtxPtr = std::shared_ptr<sd_ctx_t>;
-using AbortStatePtr = std::shared_ptr<AbortHelper::AbortState>;
+// Everything tied to one native generation context. Shared between the JS
+// wrapper and in-flight workers so close() / GC cannot free the native
+// context while a worker thread still uses it; the context is freed when the
+// last reference drops.
+struct SdHandle {
+    sd_ctx_t* ctx = nullptr;
+    // The model configuration the context was created with. Kept so
+    // loadControlNet / unloadControlNet can re-apply it with a different
+    // control_net_path (upstream replaced the hot-swap calls with whole-config
+    // replacement). Only touched by serialized workers.
+    Native::OptPtr model_opts;
+    std::string control_net_path;  // "" = none; mirrors model_opts
+    std::atomic<bool> has_control_net{false};
+    AbortHelper::AbortState abort;
+    // Progress callback userdata; registered on ctx, so it must outlive it.
+    Progress::Binding binding;
+
+    SdHandle(sd_ctx_t* c, Native::OptPtr opts) : ctx(c), model_opts(std::move(opts)) {
+        binding.abort = &abort;
+        binding.sd_ctx = ctx;
+    }
+    ~SdHandle() {
+        if (ctx) sd_ctx_free(ctx);
+    }
+    SdHandle(const SdHandle&) = delete;
+    SdHandle& operator=(const SdHandle&) = delete;
+};
+
+using SdCtxPtr = std::shared_ptr<SdHandle>;
 
 class StableDiffusionContext : public Napi::ObjectWrap<StableDiffusionContext> {
   public:
@@ -17,10 +48,8 @@ class StableDiffusionContext : public Napi::ObjectWrap<StableDiffusionContext> {
 
     StableDiffusionContext(const Napi::CallbackInfo& info);
 
-    // Shared-ownership handles for workers driven by other wrappers
-    // (AdetailerContext runs inpaint generations on this ctx).
-    SdCtxPtr shared_ctx() const { return ctx_; }
-    AbortStatePtr abort_state() const { return abort_state_; }
+    // Takes ownership of a handle produced by CreateContextWorker.
+    static Napi::Object Wrap(Napi::Env env, SdCtxPtr handle);
 
   private:
     static Napi::FunctionReference constructor_;
@@ -37,13 +66,7 @@ class StableDiffusionContext : public Napi::ObjectWrap<StableDiffusionContext> {
     void Close(const Napi::CallbackInfo& info);
     Napi::Value IsClosed(const Napi::CallbackInfo& info);
 
-    // Shared with in-flight workers so close() / GC can't free the native
-    // context while a worker thread is still using it. The underlying
-    // sd_ctx_t is freed when the last ref (JS wrapper or worker) drops.
-    SdCtxPtr ctx_;
+    bool EnsureOpen(Napi::Env env);
 
-    // Per-ctx cancellation flag. Held alongside ctx_ by in-flight workers
-    // so they watch this ctx specifically and aborts on one ctx don't
-    // bleed into another.
-    AbortStatePtr abort_state_;
+    SdCtxPtr handle_;
 };

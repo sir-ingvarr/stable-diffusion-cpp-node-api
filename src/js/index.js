@@ -246,17 +246,18 @@ class UpscalerContext {
     }
 
     /**
-     * Upscale an image.
+     * Upscale an image by the model's native scale (see getUpscaleFactor()).
      * @param {{width: number, height: number, channel: number, data: Buffer}} image
-     * @param {number} [upscaleFactor=4]
-     * @param {{ signal?: AbortSignal }} [options]
+     * @param {number} [upscaleFactor] Ignored: the scale is fixed by the model.
+     * @param {{ signal?: AbortSignal, repeats?: number }} [options]
+     *   `repeats` runs the model that many times in a row (1-16).
      * @returns {Promise<{width: number, height: number, channel: number, data: Buffer}>}
      */
-    upscale(image, upscaleFactor = 4, options) {
-        const { signal } = options || {};
+    upscale(image, upscaleFactor, options) {
+        const { signal, repeats } = options || {};
         const n = this.#native;
         return chainAbortable(this, signal, () =>
-            withAbortSignal(n.upscale(image, upscaleFactor), signal, true, () => n.abort()),
+            withAbortSignal(n.upscale(image, repeats), signal, true, () => n.abort()),
         );
     }
 
@@ -301,7 +302,9 @@ class AdetailerContext {
     }
 
     /**
-     * Create an ADetailer context (loads the YOLO-style detector model).
+     * ADetailer is not supported in this version: stable-diffusion.cpp
+     * master-1278 removed its C API in favour of DGL workflows, so this
+     * always rejects with code 'SD_STATUS_UNSUPPORTED'.
      * @param {{ detectorPath: string, nThreads?: number, backend?: string,
      *           paramsBackend?: string, signal?: AbortSignal }} options
      * @returns {Promise<AdetailerContext>}

@@ -16,8 +16,8 @@
 #include "abort_helper.h"
 #include "adetailer_context.h"
 #include "callbacks/log_callback.h"
-#include "callbacks/preview_callback.h"
-#include "callbacks/progress_callback.h"
+#include "callbacks/progress.h"
+#include "helpers/canny.h"
 #include "helpers/image_helpers.h"
 #include "helpers/params_converter.h"
 #include "sd_context.h"
@@ -124,8 +124,8 @@ static Napi::Value GetUpscalerModelScale(const Napi::CallbackInfo& info) {
         return env.Undefined();
     }
     std::string path = info[0].As<Napi::String>().Utf8Value();
-    // Reads model metadata only; 0 = not a recognized RGB ESRGAN model.
-    return Napi::Number::New(env, get_upscaler_model_scale(path.c_str()));
+    // Reads model metadata only; 0 = not a recognized RGB upscaler.
+    return Napi::Number::New(env, sd_upscaler_probe_scale(path.c_str()));
 }
 
 // listDevices() → [{ name, description }] — ggml backend devices accepted by
@@ -187,39 +187,34 @@ static Napi::Value SetImatrixCollection(const Napi::CallbackInfo& info) {
     return env.Undefined();
 }
 
+// Edge detection in place on an RGB image. Returns false (leaving the pixels
+// untouched) when the thresholds or the image are not accepted.
 static Napi::Value PreprocessCanny(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 1 || !info[0].IsObject()) {
         Napi::TypeError::New(env, "Expected image object").ThrowAsJavaScriptException();
         return env.Undefined();
     }
-
-    Napi::Object imgObj = info[0].As<Napi::Object>();
-    sd_image_t img = {};
-    img.width = imgObj.Get("width").As<Napi::Number>().Uint32Value();
-    img.height = imgObj.Get("height").As<Napi::Number>().Uint32Value();
-    img.channel = imgObj.Get("channel").As<Napi::Number>().Uint32Value();
-    // preprocess_canny works in-place, so use the Buffer directly
-    Napi::Buffer<uint8_t> buf = imgObj.Get("data").As<Napi::Buffer<uint8_t>>();
-    img.data = buf.Data();
-
-    float highThreshold = 1.0f;
-    float lowThreshold = 0.1f;
-    float weak = 0.2f;
-    float strong = 1.0f;
-    bool inverse = false;
-
-    if (info.Length() >= 2 && info[1].IsObject()) {
-        Napi::Object opts = info[1].As<Napi::Object>();
-        highThreshold = static_cast<float>(ParamsConverter::GetDouble(opts, "highThreshold", highThreshold));
-        lowThreshold = static_cast<float>(ParamsConverter::GetDouble(opts, "lowThreshold", lowThreshold));
-        weak = static_cast<float>(ParamsConverter::GetDouble(opts, "weak", weak));
-        strong = static_cast<float>(ParamsConverter::GetDouble(opts, "strong", strong));
-        inverse = ParamsConverter::GetBool(opts, "inverse", inverse);
+    ImageHelpers::ImageView view;
+    std::string error;
+    if (!ImageHelpers::ReadImage(info[0], "image", view, error)) {
+        Napi::TypeError::New(env, error).ThrowAsJavaScriptException();
+        return env.Undefined();
     }
 
-    bool result = preprocess_canny(img, highThreshold, lowThreshold, weak, strong, inverse);
-    return Napi::Boolean::New(env, result);
+    Canny::Params p;
+    if (info.Length() >= 2 && info[1].IsObject()) {
+        Napi::Object opts = info[1].As<Napi::Object>();
+        p.high_threshold = ParamsConverter::GetDouble(opts, "highThreshold", p.high_threshold);
+        p.low_threshold = ParamsConverter::GetDouble(opts, "lowThreshold", p.low_threshold);
+        p.weak = ParamsConverter::GetDouble(opts, "weak", p.weak);
+        p.strong = ParamsConverter::GetDouble(opts, "strong", p.strong);
+        p.inverse = ParamsConverter::GetBool(opts, "inverse", p.inverse);
+    }
+
+    // The validated view points into the caller's buffer; write back into it.
+    uint8_t* pixels = const_cast<uint8_t*>(view.data);
+    return Napi::Boolean::New(env, Canny::Run(view, p, pixels, error));
 }
 
 // --- Module init ---
@@ -290,11 +285,6 @@ static Napi::Object Init(Napi::Env env, Napi::Object exports) {
     ggml_backend_load_all_from_path(addon_dir.empty() ? nullptr : addon_dir.c_str());
 #endif
 
-    // Register our progress callback once. It must stay registered even
-    // when the user hasn't set a JS callback, because it's also our
-    // cancellation point.
-    ProgressCallback::Init();
-
     StableDiffusionContext::Init(env, exports);
     UpscalerContext::Init(env, exports);
     AdetailerContext::Init(env, exports);
@@ -312,8 +302,8 @@ static Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("saveImatrix", Napi::Function::New(env, SaveImatrix));
     exports.Set("setImatrixCollection", Napi::Function::New(env, SetImatrixCollection));
     exports.Set("setLogCallback", Napi::Function::New(env, LogCallback::Set));
-    exports.Set("setProgressCallback", Napi::Function::New(env, ProgressCallback::Set));
-    exports.Set("setPreviewCallback", Napi::Function::New(env, PreviewCallback::Set));
+    exports.Set("setProgressCallback", Napi::Function::New(env, Progress::SetProgress));
+    exports.Set("setPreviewCallback", Napi::Function::New(env, Progress::SetPreview));
 
     return exports;
 }

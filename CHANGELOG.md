@@ -8,7 +8,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Changelog entries start at the 2026-10-09 upstream bump; earlier history lives
 in the git log.
 
-## [Unreleased]
+## [0.16.0] - 2026-12-21
+
+### Added
+
+- **New options from upstream master-1278.** Context: `attnType`,
+  `attnScale`, `linearType`, `linearScale`, `flashAttnMode`,
+  `convDirectMode`, `batchedCfg`, `disableSegmentedCompute`, `maxRam`,
+  `vaeFormat`, `uncondDiffusionModelPath`, `audioEncoderPath`,
+  `audioVaePath`, `embeddingsConnectorsPath`. Image generation:
+  `controlType`, `qwenImageLayers`. Sampling: `sampleParams.extraArgs`.
+  Hires fix: `hires.customSigmas`. Upscaler: `linearType` on `create()` and
+  `repeats` on `upscale()`.
+
+### Changed
+
+- **stable-diffusion.cpp updated master-951 (`f89d9b1`) → master-1278
+  (`f5917dd`).** Upstream replaced its C API (opaque option objects, typed
+  setters, `sd_result_t`, `sd_tensor_t`) and now runs every pipeline as a
+  DGL graph. The native layer was rewritten against the new API; the JS API
+  is unchanged except as listed below. Inherited upstream work includes new
+  model families (FLUX.3 Klein, Anima / Anima Edit, Ideogram 4, MiniMax-H3,
+  MOSS Image and others), new samplers/schedulers, quantized (INT8 /
+  SageAttention) attention paths (see `attnType` / `linearType` under
+  Added), and ggml v1.0. Model names and sampler
+  names are passed through as strings, so new upstream values work without
+  wrapper changes.
+- **Errors now carry a `code`** naming the upstream status
+  (`SD_STATUS_LOAD_FAILED`, `SD_STATUS_OUT_OF_RANGE`, `SD_STATUS_UNSUPPORTED`,
+  `SD_STATUS_CANCELLED`, ...), and messages include upstream's diagnostic.
+- **Recognised options are validated instead of silently coerced.** A
+  wrongly typed option, an unknown sampler/scheduler/enum name, or an
+  out-of-range value now rejects with a message naming the option. In
+  particular `batchCount`, `width`, `height`, `sampleSteps`, `videoFrames`
+  and `fps` must be at least 1 and `eta` must not be negative (omit the
+  option for the default). `nThreads` of 0 or below still means automatic.
+  Property names the wrapper does not know are still ignored. Only options
+  the caller supplied are sent to the engine; everything else uses the
+  (often model-dependent) library default.
+- **Callbacks no longer keep the process alive.** A registered log,
+  progress or preview callback used to hold the event loop open until it
+  was cleared; in-flight operations still do.
+- **Progress events** gain `stage` (`"sampling"`, `"loading"`, `"tiling"`, ...)
+  plus optional `detail` / `unit`. Each sampling pass now starts with a
+  `step: 0` event. Events with an unknown total are not delivered.
+- **Model weights load on first use by default.** `create()` still validates
+  every configured model file (and rejects on a bad path) but returns
+  sooner, and the first generation pays the weight load. Pass
+  `eagerLoad: true` to load weights during `create()`.
+- **`abort()` is more responsive.** It now reaches the engine directly and
+  takes effect after the current sampling step or pipeline stage, including
+  during text encoding and VAE decode, which previously ran to completion.
+  A single long stage (such as one VAE decode) still finishes first.
+- `preprocessCanny()` runs through upstream's DGL `image::canny`. It now
+  requires RGB input, thresholds in [0, 1] and `lowThreshold <=
+  highThreshold`, returning `false` (pixels untouched) otherwise, and throws
+  on a buffer shorter than width × height × channel.
+- `loadControlNet()` / `unloadControlNet()` keep their behaviour but are
+  implemented by re-applying the context's model configuration (upstream
+  removed the dedicated hot-swap calls).
+- `getDefaultSampleMethod()` / `getDefaultScheduler()` have no public
+  upstream equivalent any more; they mirror upstream's internal selection.
+- `extractMetaData()` reports upstream's model id and name for model
+  families newer than the wrapper's own version table.
+- Local patch `0004-ggml-extend-cancel-checkpoint` is dropped: upstream
+  now checks for cancellation between pipeline stages itself.
+
+### Removed (moved to DGL upstream)
+
+Upstream master-1278 removed these from the C API in favour of explicit DGL
+workflows. They now reject with code `SD_STATUS_UNSUPPORTED` instead of
+being silently dropped; no-op defaults (e.g. `shiftedTimestep: 0`) are still
+accepted.
+
+- `AdetailerContext` (`create()` always rejects).
+- PhotoMaker: `photoMakerPath`, `photoMaker`.
+- Skip-layer guidance: an active `sampleParams.guidance.slg`.
+- Timestep shifting: a non-zero `sampleParams.shiftedTimestep`.
+- Custom reference-image handling: `refImageArgs`,
+  `autoResizeRefImage: false`, `increaseRefIndex: true`.
+- Independent high-noise sampling settings: `highNoiseSampleParams` now
+  only takes `sampleSteps`.
+- `prediction: 'flux2_flow'` (use `'auto'` or omit it).
+- `cache.scmPolicyDynamic: false` (upstream bug: the engine always uses the
+  dynamic policy, and forwarding the key breaks generation; `true` is
+  accepted. See `docs/UPSTREAM_BUGS.md` #5).
+- The `upscaleFactor` argument of `UpscalerContext#upscale` is ignored (it
+  was already unused upstream); the output scale is the model's.
+
+### Fixed
+
+- `LogLevel` typing: levels are 0 = debug, 1 = verbose, 2 = info, 3 = warn,
+  4 = error (the declaration listed four levels).
+- `extractMetaData()` is built with the same tensor-name limit as the
+  library (160 characters; the addon previously used ggml's default of 64).
+- Image inputs accept `Uint8ClampedArray` data (canvas `ImageData.data`)
+  and are bounds-checked: a buffer shorter than width × height × channel is
+  rejected instead of being read out of bounds.
+
+## [0.15.0] - 2026-10-11
 
 ### Added
 
@@ -181,9 +279,6 @@ in the git log.
 
 ### Notes
 
-- Verified on macOS ARM64 (Metal, SDXL SafeTensors): `npm test`, `smoke.js`,
-  `smoke_abort.js` (pre/immediate/mid-run abort + post-abort reuse),
-  `smoke_hires.js` (pixel and latent hires at 1024²).
 - Known cosmetic issue: exiting the process without disposing a live context
   can hit a ggml assert during `exit()` teardown on the new upstream. Dispose
   contexts before exit.

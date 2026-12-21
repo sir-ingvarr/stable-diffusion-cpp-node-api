@@ -3,124 +3,111 @@
 #include <napi.h>
 #include <stable-diffusion.h>
 
+#include <memory>
+#include <string>
 #include <utility>
 
 #include "../abort_helper.h"
 #include "../upscaler_context.h"
 #include "helpers/image_helpers.h"
+#include "helpers/native.h"
 #include "helpers/params_converter.h"
+#include "promise_worker.h"
 
-class CreateUpscalerWorker : public Napi::AsyncWorker {
+class CreateUpscalerWorker : public PromiseWorker {
   public:
-    CreateUpscalerWorker(Napi::Env env, const std::string& esrgan_path,
-                         bool offload, bool direct, int n_threads, int tile_size,
-                         Napi::FunctionReference& constructor)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          constructor_ref_(constructor),
-          esrgan_path_(esrgan_path),
-          offload_(offload),
-          direct_(direct),
-          n_threads_(n_threads),
-          tile_size_(tile_size),
-          ctx_(nullptr) {}
-
-    Napi::Promise::Deferred& Deferred() { return deferred_; }
+    CreateUpscalerWorker(Napi::Env env, const Napi::Object& opts)
+        : PromiseWorker(env), builder_(ParamsConverter::BuildUpscalerOptions(opts)) {}
 
     void Execute() override {
-        // The old `offload` bool became backend assignment strings upstream;
-        // map it the same way the CLI compat alias does (params on CPU).
-        ctx_ = new_upscaler_ctx(esrgan_path_.c_str(), direct_, n_threads_, tile_size_,
-                                nullptr, offload_ ? "*=cpu" : nullptr);
-        if (!ctx_) {
-            SetError("Failed to create upscaler context");
+        if (!builder_.ok()) {
+            Fail(builder_.failure());
+            return;
         }
+        sd_upscaler_t* raw = nullptr;
+        sd_status_t st = sd_upscaler_create(builder_.get(), &raw);
+        if (st != SD_STATUS_OK) {
+            Fail(st, Native::Failure::Capture(st).Describe("Failed to create upscaler context"));
+            return;
+        }
+        auto handle = std::make_shared<UpscalerHandle>(raw);
+        st = Progress::RegisterUpscaler(raw, handle->binding);
+        if (st != SD_STATUS_OK) {
+            Fail(st, Native::Failure::Capture(st).Describe("Failed to register progress callback"));
+            return;
+        }
+        handle_ = std::move(handle);
     }
 
     void OnOK() override {
-        Napi::Env env = Env();
-        Napi::HandleScope scope(env);
-        Napi::External<upscaler_ctx_t> ext = Napi::External<upscaler_ctx_t>::New(env, ctx_);
-        Napi::Object obj = constructor_ref_.New({ext});
-        deferred_.Resolve(obj);
-    }
-
-    void OnError(const Napi::Error& e) override {
-        deferred_.Reject(e.Value());
+        Napi::HandleScope scope(Env());
+        deferred_.Resolve(UpscalerContext::Wrap(Env(), std::move(handle_)));
     }
 
   private:
-    Napi::Promise::Deferred deferred_;
-    Napi::FunctionReference& constructor_ref_;
-    std::string esrgan_path_;
-    bool offload_;
-    bool direct_;
-    int n_threads_;
-    int tile_size_;
-    upscaler_ctx_t* ctx_;
+    Native::OptBuilder builder_;
+    UpscalerCtxPtr handle_;
 };
 
-class UpscaleWorker : public Napi::AsyncWorker {
+// The upscale factor argument of the previous API was unused upstream and
+// has been removed: the output scale is always the model's native scale.
+class UpscaleWorker : public PromiseWorker {
   public:
-    UpscaleWorker(Napi::Env env, UpscalerCtxPtr ctx, std::shared_ptr<AbortHelper::AbortState> abort_state,
-                  const Napi::Object& imgObj, uint32_t factor, ArrayStore& /*as*/)
-        : Napi::AsyncWorker(env),
-          deferred_(Napi::Promise::Deferred::New(env)),
-          ctx_(std::move(ctx)),
-          abort_state_(std::move(abort_state)),
-          factor_(factor) {
-        input_ = ImageHelpers::ExtractImage(imgObj, as_);
-        result_ = {};
+    // `repeats` (optional) runs the model that many times in a row.
+    UpscaleWorker(Napi::Env env, UpscalerCtxPtr handle, const Napi::Value& image, const Napi::Value& repeats)
+        : PromiseWorker(env), handle_(std::move(handle)), builder_(sd_upscale_opt_create()) {
+        std::string error;
+        Native::TensorPtr t = ImageHelpers::ToTensor(image, "image", error);
+        if (!t) {
+            builder_.Fail(SD_STATUS_INVALID_ARGUMENT, error);
+            return;
+        }
+        builder_.SetTensor("image", t.get());
+        if (repeats.IsUndefined() || repeats.IsNull()) return;
+        const double d = repeats.IsNumber() ? repeats.As<Napi::Number>().DoubleValue() : 0.0;
+        if (!repeats.IsNumber() || d != d) {
+            builder_.Fail(SD_STATUS_TYPE_MISMATCH, "option 'repeats' must be a number");
+            return;
+        }
+        builder_.Label("repeats");
+        builder_.SetInt("repeats", static_cast<int64_t>(d));
     }
 
-    Napi::Promise::Deferred& Deferred() { return deferred_; }
-
     void Execute() override {
-        try {
-            AbortHelper::Scope abort_scope(*abort_state_);
-            // upscale() now returns an image array via out-params (bool = success).
-            sd_image_t* images_out = nullptr;
-            int num_out = 0;
-            if (!upscale(ctx_.get(), input_, factor_, &images_out, &num_out) ||
-                num_out < 1 || !images_out) {
-                if (images_out) free_sd_images(images_out, num_out);
-                result_ = {};
-                SetError("Upscaling failed");
-                return;
-            }
-            // Single input image → first output is ours; free any extras.
-            result_ = images_out[0];
-            images_out[0].data = nullptr;
-            free_sd_images(images_out, num_out);
-        } catch (const AbortHelper::AbortException&) {
-            result_ = {};
-            SetError("Aborted");
-        } catch (const std::exception& e) {
-            result_ = {};
-            SetError(e.what());
-        } catch (...) {
-            result_ = {};
-            SetError("Upscaling failed (unknown exception)");
+        UpscalerHandle& h = *handle_;
+        AbortHelper::Scope abort_scope(h.abort);
+        if (!builder_.ok()) {
+            Fail(builder_.failure());
+            return;
+        }
+        if (AbortHelper::isRequested(h.abort)) {
+            Fail(SD_STATUS_CANCELLED, "Aborted");
+            return;
+        }
+        sd_result_t* raw = nullptr;
+        sd_status_t st = sd_upscale(h.upscaler, builder_.get(), &raw);
+        const Native::Failure f = Native::Failure::Capture(st);
+        Native::ResultPtr result(raw);
+        if (st != SD_STATUS_OK) {
+            if (AbortHelper::isRequested(h.abort))
+                Fail(SD_STATUS_CANCELLED, "Aborted");
+            else
+                Fail(st, f.Describe("Upscaling failed"));
+            return;
+        }
+        if (sd_result_get_image_count(result.get()) < 1 ||
+            !ImageHelpers::CopyImageTensor(sd_result_get_image(result.get(), 0), image_)) {
+            Fail(SD_STATUS_GENERATION_FAILED, "Upscaling failed: unexpected result layout");
         }
     }
 
     void OnOK() override {
-        Napi::Env env = Env();
-        Napi::HandleScope scope(env);
-        deferred_.Resolve(ImageHelpers::ImageToJS(env, result_));
-    }
-
-    void OnError(const Napi::Error& e) override {
-        if (result_.data) free(result_.data);
-        deferred_.Reject(e.Value());
+        Napi::HandleScope scope(Env());
+        deferred_.Resolve(ImageHelpers::ImageToJS(Env(), image_));
     }
 
   private:
-    Napi::Promise::Deferred deferred_;
-    UpscalerCtxPtr ctx_;
-    std::shared_ptr<AbortHelper::AbortState> abort_state_;
-    sd_image_t input_;
-    uint32_t factor_;
-    sd_image_t result_;
-    ArrayStore as_;
+    UpscalerCtxPtr handle_;
+    Native::OptBuilder builder_;
+    ImageHelpers::OwnedImage image_;
 };

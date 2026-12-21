@@ -1,7 +1,7 @@
 # Upstream stable-diffusion.cpp bugs fixed by local patches
 
-This document describes the four upstream bugs that `patches/` carries fixes
-for. Each entry is self-contained so the issue can be filed upstream verbatim.
+This document describes the upstream bugs that `patches/` carries (or
+carried) fixes for. Each entry is self-contained so the issue can be filed upstream verbatim.
 
 ---
 
@@ -115,13 +115,13 @@ for T5), so the diffusion model sees real, in-distribution embeddings for
 the missing-chunk positions instead of literal zero vectors — same trick
 sd-webui's chunked prompt path uses.
 
-Verified deterministic on M3 Max + Metal + SD3.5 medium with prompts up to
+Verified deterministic on the Metal backend with SD3.5 medium and prompts up to
 5 T5 chunks (~385 tokens) where CLIP is at 4 chunks: previously 4-of-5
 runs differed with `seed=42`; with the patch all 5 runs are byte-identical.
 Short prompts produce bit-identical output to the pre-patch behaviour.
 
 ### Encountered in node-stable-diffusion-cpp
-The pain showed up on the Metal backend (M3 Max) as a **reproducibility
+The pain showed up on the Metal backend as a **reproducibility
 bug**: the same SD3.5 medium context, same `seed: 42`, same long prompt
 produced visibly different images across calls. Initially looked like a
 node-stable-diffusion-cpp seeding bug — turned out the seed was being
@@ -215,7 +215,23 @@ warning that AYS isn't supported on SD2.x — just a crash on the first
 
 ## 4. GGMLRunner: cancellation point only at sampling-step boundary
 
-**Patch:** `patches/0004-ggml-extend-cancel-checkpoint.patch`
+**Status:** resolved upstream (master-1278); patch removed. The pipeline now
+runs as DGL graphs whose executor checks cancellation between every node
+(text encode, sampling, VAE, upscaler tiles), and `sd_cancel_generation()` is
+thread-safe, so the wrapper calls it directly from `abort()`. An abort now
+takes effect after the current sampling step or graph node; a single long
+node (a weight load, one VAE decode) still runs to completion first.
+
+**Known contract deviation (upscaler only):** `sd_upscale()` has no public
+cancel entry point, so `UpscalerContext#abort()` throws from the progress
+callback, which upstream documents as "must not throw". It is caught by
+upstream's API boundary (`sd::api::call`) and unwinds through the same
+frames as upstream's own cancellation checks (`RunEvents::report()` throws
+`SD_STATUS_CANCELLED` around every event), so it is safe in practice. The
+clean fix is a small upstream addition exporting an upscaler cancel (the
+upscaler already owns a cancellable generation context).
+
+**Patch:** removed (was `patches/0004-ggml-extend-cancel-checkpoint.patch`)
 **File:** `src/core/ggml_runner.cpp` (pre-reorg: `src/ggml_extend.hpp`) — `GGMLRunner::compute()` template
 
 ### Expected behaviour
@@ -286,3 +302,35 @@ sampler's `pretty_progress` call, so anything outside the sampler ran
 to completion regardless of host abort state. After the patch, every
 ggml graph compute in the engine becomes an abort checkpoint, and
 `abort()` takes effect within "one in-flight graph" everywhere.
+
+---
+
+## 5. `cache.scm_policy_dynamic` is accepted but breaks generation
+
+**Status:** open upstream (master-1278). Worked around in the wrapper, no
+patch: `scmPolicyDynamic: true` (the engine default) is not forwarded, and
+`false` is rejected with `SD_STATUS_UNSUPPORTED`.
+**Files:** `src/api/options.cpp`, `src/api/generation_program.cpp`
+(`cache_options()`), `src/dgl/bindings/registration.cpp` (`cache` builtin),
+`src/dgl/bindings/values.cpp`
+
+### Expected behaviour
+Setting `cache.scm_policy_dynamic` (documented in `docs/guides/c_api.md`)
+selects the static or dynamic SCM policy for DBCache / Cache-DiT.
+
+### Actual behaviour
+`sd_opt_set_bool(opt, "cache.scm_policy_dynamic", ...)` succeeds, but any
+generation with a cache mode enabled then fails with
+`SD_STATUS_INVALID_ARGUMENT: unknown argument 'scm_policy_dynamic' for
+'cache'`, whatever the value.
+
+### Tech details
+`cache_options()` forwards every set `cache.*` key (except the two
+block-count keys it deliberately skips) into the generated DGL
+`cache(...)` call, but the `cache` builtin does not register
+`scm_policy_dynamic`, and `values.cpp` has no branch for it. Below that, the
+runtime cache parameters no longer carry the field, so `cache_dit.hpp`
+always runs with its default `scm_policy_dynamic = true`. Either the key
+should be removed from the option table, or plumbed through the builtin,
+the value binding and `sample-cache.cpp` into `DBCacheConfig`.
+
